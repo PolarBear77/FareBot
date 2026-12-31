@@ -397,11 +397,18 @@ class FastFlightsProvider(AbstractFlightProvider):
         departure_date: str,
         return_date: Optional[str] = None,
         currency: str = "EUR",
-        direct_only: bool = False
+        direct_only: bool = False,
+        single_ticket_only: bool = False,
+        expand_city: bool = True,
     ) -> List[FlightOffer]:
+        """single_ticket_only hides Google's own self-transfer and separate-ticket itineraries, so a price is
+        one ticket. expand_city=False sends a city code (TYO, PAR) as one query instead of one per airport."""
         key = (origin.upper(), destination.upper(), departure_date, return_date, currency, direct_only)
+        if single_ticket_only or not expand_city:  # keep the default key, so existing cache entries still match
+            key += (single_ticket_only, expand_city)
         return await self.cache.get_or_fetch(key, lambda: self._search_google(
-            key, origin, destination, departure_date, return_date, currency, direct_only))
+            key, origin, destination, departure_date, return_date, currency, direct_only,
+            single_ticket_only, expand_city))
 
     async def _search_google(
         self,
@@ -412,14 +419,18 @@ class FastFlightsProvider(AbstractFlightProvider):
         return_date: Optional[str],
         currency: str,
         direct_only: bool,
+        single_ticket_only: bool = False,
+        expand_city: bool = True,
     ) -> List[FlightOffer]:
         # Only destinations expand MULTI_AIRPORT_CITIES: Google handles metro city origins (LON, PAR, NYC)
         # natively, while expanding both sides would multiply /search and /explore queries by up to 7x.
-        target_destinations = MULTI_AIRPORT_CITIES.get(destination.upper(), [destination])
+        target_destinations = (MULTI_AIRPORT_CITIES.get(destination.upper(), [destination]) if expand_city
+                               else [destination])
         t_start = time.perf_counter()
 
         results = await asyncio.gather(*(
-            self._fetch(origin, dest, departure_date, return_date, currency, direct_only)
+            self._fetch(origin, dest, departure_date, return_date, currency, direct_only,
+                        single_ticket_only=single_ticket_only)
             for dest in target_destinations
         ))
         if all(batch is None for batch in results):
@@ -445,6 +456,7 @@ class FastFlightsProvider(AbstractFlightProvider):
         currency: str,
         direct_only: bool,
         strict: bool = False,
+        single_ticket_only: bool = False,
     ) -> Optional[List[FlightOffer]]:
         """Offers for one airport, or None if Google couldn't be searched. With strict, a page
         without readable flight data raises PageFormatError instead of counting as no flights."""
@@ -459,6 +471,8 @@ class FastFlightsProvider(AbstractFlightProvider):
         }
         if direct_only:
             query_kwargs["max_stops"] = 0
+        if single_ticket_only:
+            query_kwargs["hide_separate_and_self_transfer"] = True
         q = create_query(**query_kwargs)
 
         async with self._scheduler().slot():

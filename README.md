@@ -142,6 +142,43 @@ python -m tools.benchmark   # searches per minute, request times and memory agai
 - One-way flights only.
 - FareBot isn't affiliated with Google. Use it for personal projects.
 
+## Incheon deals and split tickets (this fork)
+
+This fork adds a one-shot alert for fares from Incheon, in Korean and in KRW, posted to one Telegram chat:
+
+```bash
+.venv/bin/python -m tools.icn_deals            # search once and post to DEAL_CHAT_ID (General topic unless DEAL_TOPIC_ID)
+.venv/bin/python -m tools.icn_deals --dry-run  # search and print the message, post nothing
+```
+
+For each destination it shows the cheapest single ticket (and the cheapest nonstop when that's dearer), with a
+Google Flights link. It then looks for **split tickets**: two separately booked one-way tickets through a hub
+(HKG, TPE, BKK, SIN, HND, NRT, PVG, MNL by default) that together cost less than the single ticket.
+
+- Every leg is searched with Google's self-transfer itineraries hidden, so each price is one real ticket.
+- The onward leg is only searched for the hubs with the cheapest first legs under the single-ticket price
+  (`SPLIT_HUBS_PER_DESTINATION`, 2 by default), so a run stays around 30 Google pages.
+- Pairs are chosen by connection risk first, then price. A pair with less than `MIN_SELF_TRANSFER_HOURS` (3 by
+  default, never below 2) on the ground, a change of airport, unknown times, or more than
+  `MAX_SELF_TRANSFER_HOURS` is never a candidate.
+- The alert labels every split as 자가환승, lists both tickets with their own links, the saving against the
+  single ticket, and warns that a missed connection on separate tickets isn't the airline's problem.
+- Nothing is sent when most routes couldn't be searched (Google's `/sgsync` check); a blocked search waits out
+  the rate-limit pause and retries twice first.
+- Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
+
+Settings live in `.env` (see the Incheon section of `.env.example`). The code is in `services/icn_scan.py`,
+`services/split_ticket.py`, `bot/formatting_ko.py` and `tools/icn_deals.py`. The interactive bot is unchanged
+and still answers in English.
+
+### Credits
+
+The split-ticket pairing in `services/split_ticket.py` is ported from
+[split-ticket-finder](https://github.com/jaimebg/split-ticket-finder) by Jaime Barreto, MIT License,
+Copyright (c) 2026 Jaime Barreto (full notice in [licenses/split-ticket-finder-LICENSE.txt](licenses/split-ticket-finder-LICENSE.txt)): its connection-risk levels, risk-first pairing and the rule of searching a
+hub's onward leg only once the first leg reached it. FareBot itself is by
+[nikosklms](https://github.com/nikosklms/FareBot), MIT License.
+
 ## License
 
 [MIT](LICENSE)
