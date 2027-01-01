@@ -2,6 +2,7 @@
 
     python -m tools.icn_deals                  # search, then send to DEAL_CHAT_ID (General topic unless DEAL_TOPIC_ID)
     python -m tools.icn_deals --dry-run        # search and print the message, send nothing
+    python -m tools.icn_deals --collect-only   # price the next round trips into the history; no Telegram
     python -m tools.icn_deals dest list        # the destination list (the way to manage it; the bot isn't run)
     python -m tools.icn_deals dest add DAD FUK
     python -m tools.icn_deals dest remove ROM
@@ -15,6 +16,7 @@ import asyncio
 import logging
 import os
 import sys
+from typing import Optional
 
 import httpx
 
@@ -22,7 +24,7 @@ import config  # loads .env before the settings are read
 from bot.formatting_ko import scan_message, split_message
 from providers.fast_flights import FastFlightsProvider
 from services import destinations
-from services.icn_roundtrip import TWO_ONEWAYS, RoundTripSettings, scan_round_trips
+from services.icn_roundtrip import TWO_ONEWAYS, Combo, Cursor, RoundTripSettings, TripPrice, collect
 from services.icn_scan import ScanSettings, Searcher, scan
 from services.price_history import DealRules, Observation, PriceHistory
 from utils.date_parser import now_local
@@ -30,6 +32,7 @@ from utils.date_parser import now_local
 logger = logging.getLogger("icn_deals")
 LAST_ALERT = config.BASE_DIR / "data" / "last_icn_alert.html"  # data/ is gitignored
 RUN_LOG = config.BASE_DIR / "data" / "icn_runs.log"
+CURSOR_FILE = config.BASE_DIR / "data" / "icn_rotation.json"  # next round-trip combination to collect
 
 
 def silent() -> bool:
@@ -60,42 +63,87 @@ def send_telegram(chunks: list[str]) -> list[int]:
     return ids
 
 
-def observations(result, round_trips) -> list[Observation]:
-    """What this run saw: the shown one-way fare per route and day, and every priced round trip."""
-    out = []
-    for route in result.routes:
-        if route.cheapest:
-            o = route.cheapest
-            out.append(Observation(route.origin, route.destination, "OW", route.date, o.price, o.currency,
-                                   "oneway", airline=o.airline))
-    for route in (round_trips.routes if round_trips else []):
-        for trip in route.trips:
-            price, kind = trip.best
-            offer = trip.outbound if kind == TWO_ONEWAYS else trip.round_trip
-            out.append(Observation(route.origin, route.destination, f"RT{trip.nights}", trip.depart_date, price,
-                                   offer.currency,
-                                   kind, return_date=trip.return_date, airline=offer.airline))
-    return out
+def _leg(offer) -> Optional[dict]:
+    if offer is None:
+        return None
+    return {"price": offer.price, "airline": offer.airline, "flight": offer.flight_number}
 
 
-def judge(history: PriceHistory, result, round_trips, now) -> dict:
-    """One verdict per route: its cheapest fare this run against its own past."""
+def trip_observation(combo: Combo, trip: TripPrice) -> Observation:
+    """A priced round trip as stored: the cheaper way to book it, with both ways kept for the alert."""
+    price, kind = trip.best
+    offer = trip.outbound if kind == TWO_ONEWAYS else trip.round_trip
+    details = {"round_trip": trip.round_trip.price if trip.round_trip else None, "two_oneways": trip.two_oneways,
+               "rt_out": _leg(trip.round_trip), "out": _leg(trip.outbound), "back": _leg(trip.inbound)}
+    return Observation(combo.origin, combo.destination, f"RT{combo.nights}", combo.depart_date, price,
+                       offer.currency, kind, return_date=combo.return_date, airline=offer.airline, details=details)
+
+
+def oneway_observations(result) -> list[Observation]:
+    """The shown one-way fare per route and day."""
+    return [Observation(r.origin, r.destination, "OW", r.date, r.cheapest.price, r.cheapest.currency, "oneway",
+                        airline=r.cheapest.airline) for r in result.routes if r.cheapest]
+
+
+def judge(history: PriceHistory, result, stored_trips, now) -> dict:
+    """One verdict per route. One-way fares are judged now; a stored round trip against what was known
+    when it was priced, so it never counts towards its own baseline."""
     verdicts = {}
     for route in result.routes:
         if route.cheapest:
             verdicts[(route.origin, route.destination, "OW")] = history.judge(
                 route.origin, route.destination, "OW", route.cheapest.currency, route.cheapest.price, now)
-    for route in (round_trips.routes if round_trips else []):
-        trip = route.best
-        if trip:
-            currency = (trip.round_trip or trip.outbound).currency
-            trip_key = f"RT{trip.nights}"  # a route's round trips are judged per stay length
-            verdicts[(route.origin, route.destination, trip_key)] = history.judge(
-                route.origin, route.destination, trip_key, currency, trip.best[0], now)
+    for trip in stored_trips:
+        verdicts[(trip.origin, trip.destination, trip.trip)] = history.judge(
+            trip.origin, trip.destination, trip.trip, trip.currency, trip.price, trip.observed_at)
     return verdicts
 
 
+def log_run(mode: str, now, searcher: Searcher, stats, completed: bool, extra: str) -> None:
+    """One RUN SUMMARY line, logged and appended to data/icn_runs.log. None of this goes to Telegram."""
+    sent = searcher.used - searcher.blocked_skips
+    summary = (f"RUN SUMMARY mode={mode} searches_sent={sent} budget={searcher.limit} "
+               f"google_requests={stats.google_requests} blocks={stats.rate_limit_pauses} "
+               f"not_sent_after_blocks={searcher.blocked_skips} {extra} completed={'yes' if completed else 'no'}")
+    logger.info(summary)
+    RUN_LOG.parent.mkdir(exist_ok=True)
+    with RUN_LOG.open("a", encoding="utf-8") as f:  # one line per run, kept so capacity can be read back later
+        f.write(f"{now.isoformat(timespec='seconds')} {summary}\n")
+
+
+async def collect_only() -> int:
+    """Price the next round-trip combinations and store them. No Telegram call of any kind."""
+    settings = ScanSettings.from_env()
+    settings.max_searches = int(os.getenv("COLLECT_SEARCHES_PER_RUN", "6"))
+    rt_settings = RoundTripSettings.from_env()
+    if rt_settings is None:
+        logger.error("Round trips are off (set STAY_NIGHTS or RETURN_DATES); nothing to collect")
+        return 1
+    provider = FastFlightsProvider()
+    provider.concurrency = settings.concurrency
+    history = PriceHistory(rules=DealRules.from_env())
+    now = now_local()
+    searcher = Searcher(provider, settings)
+    try:
+        result = await collect(searcher, rt_settings, settings.origins, settings.destinations, Cursor(CURSOR_FILE))
+    finally:
+        await provider.close()
+    found = [trip_observation(combo, trip) for combo, trip in result.priced]
+    # The one-way out of each round trip is the same fare the alert searches, so it counts for that route too.
+    found += [Observation(c.origin, c.destination, "OW", c.depart_date, t.outbound.price, t.outbound.currency,
+                          "oneway", airline=t.outbound.airline) for c, t in result.priced if t.outbound]
+    history.record(now, found)
+    history.close()
+    stats = provider.stats()
+    completed = stats.rate_limit_pauses == 0 and len(result.priced) == len(result.planned)
+    log_run("collect", now, searcher, stats, completed,
+            f"combos={len(result.priced)}/{len(result.planned)} cursor={result.start}->{result.next} "
+            f"cycle={result.total}")
+    return 0
+
+
 async def run(dry_run: bool) -> int:
+    """The alert: one-way fares priced now, round trips from the collect runs' history."""
     settings = ScanSettings.from_env()
     rt_settings = RoundTripSettings.from_env()
     send_mode = os.getenv("SEND_MODE", "digest").strip().lower()
@@ -103,45 +151,26 @@ async def run(dry_run: bool) -> int:
     provider.concurrency = settings.concurrency  # read when the slot scheduler is first created
     history = PriceHistory(rules=DealRules.from_env())
     now = now_local()
-    logger.info(f"Scanning {settings.origins} -> {settings.destinations} on {settings.dates} "
-                f"via hubs {settings.hubs}, round trips {'on' if rt_settings else 'off'}, "
+    logger.info(f"Scanning {settings.origins} -> {settings.destinations} on {settings.dates}, "
                 f"at most {settings.max_searches} searches")
     searcher = Searcher(provider, settings)
-    round_trips = None
-
-    async def price_round_trips() -> None:
-        # Between the one-way fares and the split legs (services/icn_scan.scan): the round trips take
-        # what the budget has left, and the split search gets whatever remains after them, often nothing.
-        nonlocal round_trips
-        if rt_settings:
-            round_trips = await scan_round_trips(searcher, rt_settings, settings.origins, settings.destinations,
-                                                 history.last_checked)
-
     try:
-        result = await scan(provider, settings, searcher=searcher, before_splits=price_round_trips)
+        result = await scan(provider, settings, searcher=searcher)
     finally:
         await provider.close()
     stats = provider.stats()
-    google_requests = stats.google_requests
-    sent = searcher.used - searcher.blocked_skips
     failed_searches = sum(1 for r in result.routes if r.error)
-    rt_priced = sum(1 for r in round_trips.routes if r.best) if round_trips else 0
-    rt_total = len(round_trips.routes) if round_trips else 0
-    completed = stats.rate_limit_pauses == 0 and searcher.blocked_skips == 0 and failed_searches == 0
-    # The run's own record; none of this goes to Telegram.
-    summary = (f"RUN SUMMARY searches_sent={sent} budget={settings.max_searches} google_requests={google_requests} "
-               f"blocks={stats.rate_limit_pauses} not_sent_after_blocks={searcher.blocked_skips} "
-               f"over_budget={searcher.skipped} oneway={len(result.routes) - failed_searches}/{len(result.routes)} "
-               f"roundtrips={rt_priced}/{rt_total} splits={'searched' if result.splits_searched else 'skipped'} "
-               f"completed={'yes' if completed else 'no'}{' dry_run' if dry_run else ''}")
-    logger.info(summary)
-    RUN_LOG.parent.mkdir(exist_ok=True)
-    with RUN_LOG.open("a", encoding="utf-8") as f:  # one line per run, kept so capacity can be read back later
-        f.write(f"{now.isoformat(timespec='seconds')} {summary}\n")
+    stored = [t for r in result.routes for t in history.latest_round_trips(r.origin, r.destination, now)]
+    log_run("send", now, searcher, stats,
+            stats.rate_limit_pauses == 0 and searcher.blocked_skips == 0 and failed_searches == 0,
+            f"over_budget={searcher.skipped} oneway={len(result.routes) - failed_searches}/{len(result.routes)} "
+            f"stored_roundtrips={len(stored)} splits={'searched' if result.splits_searched else 'skipped'}"
+            f"{' dry_run' if dry_run else ''}")
 
-    verdicts = judge(history, result, round_trips, now)
-    history.record(now, observations(result, round_trips))
-    text = scan_message(result, now, google_requests, round_trips, verdicts, searches=sent)
+    verdicts = judge(history, result, stored, now)
+    history.record(now, oneway_observations(result))
+    text = scan_message(result, now, stats.google_requests, rt_settings, stored, verdicts,
+                        searches=searcher.used - searcher.blocked_skips)
     chunks = split_message(text)
     print("\n\n".join(chunks))
 
@@ -190,6 +219,8 @@ def destinations_command(action: str, codes: list[str]) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="print the message instead of sending it")
+    parser.add_argument("--collect-only", action="store_true",
+                        help="price the next round trips into the history; never touches Telegram")
     sub = parser.add_subparsers(dest="command")
     dest = sub.add_parser("dest", help="list, add or remove destinations (saved in data/icn_destinations.json)")
     dest.add_argument("action", choices=["list", "add", "remove"])
@@ -201,7 +232,7 @@ def main() -> None:
         sys.exit(destinations_command(args.action, args.codes))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # its request log line would include the bot token
-    sys.exit(asyncio.run(run(args.dry_run)))
+    sys.exit(asyncio.run(collect_only() if args.collect_only else run(args.dry_run)))
 
 
 if __name__ == "__main__":

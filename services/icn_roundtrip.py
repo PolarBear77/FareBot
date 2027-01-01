@@ -1,27 +1,24 @@
 """Round trips from Incheon: one round-trip ticket against two one-way tickets, whichever is cheaper.
 
-Two ways to say which trips: explicit pairs (DEPART_DATES with RETURN_DATES, matched in order), or a stay
-length (STAY_NIGHTS, with STAY_NIGHTS_BY_DEST overrides such as PAR:6) departing on the one-way search day,
-or over DEPART_WINDOW / DEPART_WINDOW_DAYS when those are set. Departing on the one-way day means the
-outbound one-way is a search the run already made, so a round trip costs 2 searches, not 3.
+Round trips are collected in small runs through the day (`tools.icn_deals --collect-only`), never priced by
+the run that sends the alert. A run takes the next (route, stay length) combinations a cursor in data/
+points at, prices each one (the round-trip ticket, the one-way out and the one-way back: 3 searches),
+stores them in the price history and moves the cursor on, so every combination comes round on a fixed
+cycle. The 03:00 alert shows each route's latest stored round trip and says how old it is.
 
-When a window holds more pairs than the budget allows, they are ranked:
-
-1. Pairs never priced come first, then the ones priced longest ago (from the price history).
-2. Then pairs that cost fewer days off: leaving Thu/Fri/Sat, coming back Sun/Mon.
-3. Then the earliest departure, then the shortest stay.
-
-Destinations take turns, starting from a different one each day, so when the budget covers only some of
-them, each still gets priced on most days.
+Which trips: STAY_NIGHTS (with STAY_NIGHTS_BY_DEST overrides such as PAR:6) leaving on the one-way search
+day (DEPART_DAYS_AHEAD, 30 by default), or the first day of DEPART_WINDOW / DEPART_WINDOW_DAYS, or explicit
+pairs (DEPART_DATES with RETURN_DATES).
 """
 from __future__ import annotations
 
-import asyncio
+import json
 import os
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Optional
 
 from fast_flights import FlightQuery, Passengers, create_query
 
@@ -141,41 +138,6 @@ class TripPrice:
         return min(options) if options else None
 
 
-@dataclass
-class RoundTripRoute:
-    origin: str
-    destination: str
-    trips: list[TripPrice] = field(default_factory=list)   # priced date pairs
-    failed: int = 0                                       # pairs where nothing could be read
-
-    @property
-    def best(self) -> Optional[TripPrice]:
-        priced = [t for t in self.trips if t.best]
-        return min(priced, key=lambda t: t.best[0]) if priced else None
-
-
-@dataclass
-class RoundTripResult:
-    settings: RoundTripSettings
-    routes: list[RoundTripRoute]
-    candidates: int = 0       # date pairs x destinations the settings describe
-    planned: int = 0          # how many of them fit in the budget and were searched
-
-    @property
-    def truncated(self) -> bool:
-        return self.planned < self.candidates
-
-
-def weekend_fit(depart: str, ret: str) -> int:
-    """2 for a Thu/Fri/Sat departure coming back Sun/Mon, 1 for either, 0 for neither."""
-    return int(date.fromisoformat(depart).weekday() in (3, 4, 5)) + int(date.fromisoformat(ret).weekday() in (6, 0))
-
-
-def rank(pairs: list[tuple[str, str]], last_checked: Callable[[str, str], Optional[str]]) -> list[tuple[str, str]]:
-    """Order in the module docstring: least recently priced, then weekend fit, then date and stay."""
-    return sorted(pairs, key=lambda p: (last_checked(*p) or "", -weekend_fit(*p), p[0], p[1]))
-
-
 def _cheapest(offers: Optional[list[FlightOffer]]) -> Optional[FlightOffer]:
     if not offers:
         return None
@@ -190,62 +152,94 @@ def round_trip_url(origin: str, destination: str, depart: str, ret: str, currenc
     return f"https://www.google.com/travel/flights/search?{urllib.parse.urlencode(q.params())}"
 
 
-async def scan_round_trips(searcher, settings: RoundTripSettings, origins: list[str], destinations: list[str],
-                           last_checked: Callable[[str, str, str, str], Optional[str]],
-                           today: Optional[date] = None) -> RoundTripResult:
-    """Price as many ranked date pairs as the searcher's remaining budget allows (see module docstring)."""
-    routes = [RoundTripRoute(o, d) for o in origins for d in destinations if not same_city(o, d)]
-    queues = {id(r): rank(settings.candidates(r.destination),
-                          lambda dep, ret, r=r: last_checked(r.origin, r.destination, dep, ret))
-              for r in routes}
-    result = RoundTripResult(settings, routes, candidates=sum(len(q) for q in queues.values()))
-    # Start from a different destination each day, so a budget that covers only some still reaches all.
-    if routes:
-        shift = (today or today_local()).toordinal() % len(routes)
-        turn_order = routes[shift:] + routes[:shift]
-    else:
-        turn_order = []
+@dataclass(frozen=True)
+class Combo:
+    origin: str
+    destination: str
+    depart_date: str
+    return_date: str
 
-    def keys(route: RoundTripRoute, dep: str, ret: str) -> list[tuple]:
-        out = [(route.origin, route.destination, dep, ret)]
-        if settings.compare_oneway:
-            out += [(route.origin, route.destination, dep, None), (route.destination, route.origin, ret, None)]
-        return out
+    @property
+    def nights(self) -> int:
+        return (date.fromisoformat(self.return_date) - date.fromisoformat(self.depart_date)).days
 
-    planned: list[tuple[RoundTripRoute, str, str]] = []
-    reserved: set[tuple] = set()
-    budget = searcher.left()
-    full = False
-    for turn in range(max((len(q) for q in queues.values()), default=0)):
-        for route in turn_order:
-            queue = queues[id(route)]
-            if turn >= len(queue):
+
+def combos(settings: RoundTripSettings, origins: list[str], destinations: list[str]) -> list[Combo]:
+    """Every (route, stay) combination, in a stable order so the cursor keeps its place from day to day."""
+    out = []
+    for origin in origins:
+        for dest in destinations:
+            if same_city(origin, dest):
                 continue
-            dep, ret = queue[turn]
-            new = [k for k in keys(route, dep, ret) if k not in reserved and searcher.would_cost(k)]
-            if len(new) > budget:
-                full = True
-                break
-            budget -= len(new)
-            reserved.update(new)
-            planned.append((route, dep, ret))
-        if full:
-            break
-    result.planned = len(planned)
+            if settings.is_scan:
+                depart = settings.window[0]
+                stay_min, stay_max = settings.stays(dest)
+                out += [Combo(origin, dest, depart.isoformat(), (depart + timedelta(days=n)).isoformat())
+                        for n in range(stay_min, stay_max + 1)]
+            else:
+                out += [Combo(origin, dest, d, r) for d, r in settings.pairs]
+    return out
 
-    async def price(route: RoundTripRoute, dep: str, ret: str) -> None:
-        jobs = [searcher.search(route.origin, route.destination, dep, ret)]
-        if settings.compare_oneway:
-            jobs += [searcher.search(route.origin, route.destination, dep),
-                     searcher.search(route.destination, route.origin, ret)]
-        found = await asyncio.gather(*jobs)
-        trip = TripPrice(dep, ret, round_trip=_cheapest(found[0]),
-                         outbound=_cheapest(found[1]) if len(found) > 1 else None,
-                         inbound=_cheapest(found[2]) if len(found) > 2 else None)
-        if trip.best:
-            route.trips.append(trip)
-        else:
-            route.failed += 1
 
-    await asyncio.gather(*(price(*p) for p in planned))
+class Cursor:
+    """Where the next collect run starts in the combination list, kept in a small JSON file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> int:
+        try:
+            return int(json.loads(self.path.read_text(encoding="utf-8"))["next"])
+        except (FileNotFoundError, KeyError, ValueError):
+            return 0
+
+    def save(self, position: int) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"next": position}) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+
+@dataclass
+class CollectResult:
+    total: int                                   # combinations in one full cycle
+    start: int                                   # cursor before the run
+    next: int                                    # cursor after it
+    planned: list[Combo] = field(default_factory=list)
+    priced: list[tuple[Combo, TripPrice]] = field(default_factory=list)
+
+
+async def price_combo(searcher, combo: Combo, compare_oneway: bool = True) -> Optional[TripPrice]:
+    """One round trip priced both ways, one search at a time; None when nothing could be read."""
+    rt = await searcher.search(combo.origin, combo.destination, combo.depart_date, combo.return_date)
+    out = back = None
+    if compare_oneway:
+        out = await searcher.search(combo.origin, combo.destination, combo.depart_date)
+        back = await searcher.search(combo.destination, combo.origin, combo.return_date)
+    trip = TripPrice(combo.depart_date, combo.return_date, round_trip=_cheapest(rt), outbound=_cheapest(out),
+                     inbound=_cheapest(back))
+    return trip if trip.best else None
+
+
+async def collect(searcher, settings: RoundTripSettings, origins: list[str], destinations: list[str],
+                  cursor: Cursor) -> CollectResult:
+    """Price the combinations from the cursor on, as many as the budget holds, and move the cursor past the
+    ones priced in a row. A combination Google blocked stays at the cursor for the next run."""
+    todo = combos(settings, origins, destinations)
+    if not todo:
+        return CollectResult(0, 0, 0)
+    start = cursor.load() % len(todo)
+    result = CollectResult(len(todo), start, start)
+    cost = 3 if settings.compare_oneway else 1
+    for step in range(min(len(todo), searcher.left() // cost)):
+        result.planned.append(todo[(start + step) % len(todo)])
+    in_a_row = True
+    for combo in result.planned:
+        trip = await price_combo(searcher, combo, settings.compare_oneway)
+        if trip:
+            result.priced.append((combo, trip))
+        in_a_row = in_a_row and trip is not None
+        if in_a_row:
+            result.next = (result.next + 1) % len(todo)
+    cursor.save(result.next)
     return result

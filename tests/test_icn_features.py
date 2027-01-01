@@ -2,13 +2,13 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from bot.formatting_ko import round_trip_lines, scan_message, verdict_line
+from bot.formatting_ko import observed_ago, scan_message, stored_trip_lines, verdict_line
 from providers.base import FlightOffer
 from services import destinations
-from services.icn_roundtrip import (ROUND_TRIP, TWO_ONEWAYS, RoundTripRoute, RoundTripSettings, TripPrice, rank,
-                                    scan_round_trips, weekend_fit)
+from services.icn_roundtrip import (ROUND_TRIP, TWO_ONEWAYS, Combo, Cursor, RoundTripSettings, TripPrice, collect,
+                                    combos)
 from services.icn_scan import RouteResult, ScanResult, ScanSettings, Searcher
-from services.price_history import DealRules, Observation, PriceHistory, quantile
+from services.price_history import DealRules, Observation, PriceHistory, StoredTrip, quantile
 
 NOW = datetime(2027, 1, 20, 9, 0)
 
@@ -83,15 +83,6 @@ def test_explicit_pairs_and_bad_input(monkeypatch):
     assert RoundTripSettings.from_env() is None
 
 
-def test_rank_prefers_unchecked_then_weekend_then_earliest():
-    fri_mon = ("2027-02-05", "2027-02-08")   # Fri -> Mon
-    tue_fri = ("2027-02-02", "2027-02-05")   # Tue -> Fri
-    wed_sun = ("2027-02-03", "2027-02-07")   # Wed -> Sun
-    assert weekend_fit(*fri_mon) == 2 and weekend_fit(*tue_fri) == 0 and weekend_fit(*wed_sun) == 1
-    checked = {fri_mon: "2027-01-19T09:00:00"}
-    assert rank([tue_fri, fri_mon, wed_sun], lambda d, r: checked.get((d, r))) == [wed_sun, tue_fri, fri_mon]
-
-
 def test_trip_uses_the_cheaper_of_one_round_trip_and_two_oneways():
     trip = TripPrice("2027-02-05", "2027-02-08", round_trip=offer("ICN", "BKK", 400000),
                      outbound=offer("ICN", "BKK", 150000), inbound=offer("BKK", "ICN", 180000, day="2027-02-08"))
@@ -108,21 +99,6 @@ class TableProvider:
                              expand_city=True, return_date=None):
         self.asked.append((origin, destination, day, return_date))
         return self.table.get((origin, destination, day, return_date), [])
-
-
-async def test_round_trip_scan_keeps_to_the_budget_and_says_so():
-    table = {("ICN", "BKK", "2027-02-05", "2027-02-08"): [offer("ICN", "BKK", 400000)],
-             ("ICN", "BKK", "2027-02-05", None): [offer("ICN", "BKK", 150000)],
-             ("BKK", "ICN", "2027-02-08", None): [offer("BKK", "ICN", 180000, day="2027-02-08")]}
-    provider = TableProvider(table)
-    settings = ScanSettings(origins=["ICN"], destinations=["BKK", "DAD"], hubs=[], dates=[], max_searches=7)
-    searcher = Searcher(provider, settings)
-    rt = RoundTripSettings(window=(date(2027, 2, 5), date(2027, 2, 6)), stay_min=3, stay_max=3)
-    result = await scan_round_trips(searcher, rt, ["ICN"], ["BKK", "DAD"], lambda *a: None)
-    assert result.candidates == 4 and result.planned == 2 and result.truncated
-    assert len(provider.asked) == 6 and searcher.used == 6   # 3 each; a third pair would need 3 more than the 1 left
-    bkk = next(r for r in result.routes if r.destination == "BKK")
-    assert bkk.best.best == (330000, TWO_ONEWAYS)
 
 
 # ── price history ───────────────────────────────────────────────────────────────────
@@ -185,32 +161,6 @@ def test_verdict_lines_show_the_numbers(tmp_path):
     assert "기준선 수집 중(1일째" in verdict_line(collecting, 1, "KRW")
 
 
-def test_round_trip_lines_say_which_way_is_cheaper():
-    route = RoundTripRoute("ICN", "BKK")
-    route.trips = [TripPrice("2027-02-05", "2027-02-08", round_trip=offer("ICN", "BKK", 300000, number="TW101"),
-                             outbound=offer("ICN", "BKK", 150000), inbound=offer("BKK", "ICN", 180000))]
-    text = "\n".join(round_trip_lines(1, route))
-    assert "왕복 1장" in text and "편도 2장이면 ₩330,000 → 왕복 1장이 ₩30,000 쌈" in text and "(TW101)" in text
-    assert "2월 5일(금) → 2월 8일(월) · 3박" in text and "hl=ko" in text
-
-
-def test_message_leaves_out_what_was_not_searched_and_never_mentions_blocks(tmp_path):
-    from services.icn_roundtrip import RoundTripResult
-    settings = ScanSettings(origins=["ICN"], destinations=["BKK", "PAR"], hubs=[], dates=["2027-02-05"])
-    route = RouteResult("ICN", "BKK", "2027-02-05", cheapest=offer("ICN", "BKK", 150000))
-    priced = RoundTripRoute("ICN", "BKK")
-    priced.trips = [TripPrice("2027-02-05", "2027-02-08", round_trip=offer("ICN", "BKK", 300000))]
-    rt = RoundTripResult(RoundTripSettings(window=(date(2027, 2, 5), date(2027, 2, 5)), stay_min=3, stay_max=3,
-                                           stays_by_dest={"PAR": (6, 6)}),
-                         [priced, RoundTripRoute("ICN", "PAR")], candidates=2, planned=1)
-    verdict = PriceHistory(tmp_path / "h.db").judge("ICN", "BKK", "OW", "KRW", 150000, NOW)
-    text = scan_message(ScanResult(settings, [route]), NOW, 20, rt, {("ICN", "BKK", "OW"): verdict}, searches=16)
-    assert "기준선 수집 중(1일째)" in text and "🔁 왕복 3박, PAR 6박 · 출발 2월 5일(금)" in text
-    assert "⇄ 방콕(BKK)" in text and "⇄ 파리(PAR)" not in text          # not priced: left out
-    assert "분할발권" not in text                                          # split search didn't run
-    assert "차단" not in text and "한도" not in text and "sgsync" not in text
-
-
 def test_stays_per_destination_and_departure_on_the_one_way_day(monkeypatch):
     monkeypatch.setenv("STAY_NIGHTS", "3")
     monkeypatch.setenv("STAY_NIGHTS_BY_DEST", "PAR:6,rom:6")
@@ -220,25 +170,6 @@ def test_stays_per_destination_and_departure_on_the_one_way_day(monkeypatch):
     assert rt.window == (date(2027, 2, 1), date(2027, 2, 1))
     assert rt.candidates("BKK") == [("2027-02-01", "2027-02-04")]
     assert rt.candidates("ROM") == [("2027-02-01", "2027-02-07")]
-
-
-async def test_round_trips_reuse_the_one_way_search_and_rotate_destinations():
-    provider = TableProvider({})
-    settings = ScanSettings(origins=["ICN"], destinations=["A", "B", "C", "D"], hubs=[], dates=[], max_searches=8)
-    searcher = Searcher(provider, settings)
-    for dest in ["AAA", "BBB", "CCC", "DDD"]:                 # the one-way scan already searched these
-        await searcher.search("ICN", dest, "2027-02-01")
-    rt = RoundTripSettings(window=(date(2027, 2, 1), date(2027, 2, 1)), stay_min=3, stay_max=3)
-    dests = ["AAA", "BBB", "CCC", "DDD"]
-    day1 = await scan_round_trips(searcher, rt, ["ICN"], dests, lambda *a: None, today=date(2027, 1, 1))
-    assert day1.planned == 2 and searcher.used == 8          # 2 searches each: round trip + one-way back
-    first = {a[1] for a in provider.asked[4:] if a[0] == "ICN"}
-    searcher2 = Searcher(TableProvider({}), settings)
-    for dest in dests:
-        await searcher2.search("ICN", dest, "2027-02-01")
-    await scan_round_trips(searcher2, rt, ["ICN"], dests, lambda *a: None, today=date(2027, 1, 2))
-    second = {a[1] for a in searcher2.provider.asked[4:] if a[0] == "ICN"}
-    assert len(first) == 2 and len(second) == 2 and first != second
 
 
 def test_old_round_trip_rows_are_keyed_by_stay_length(tmp_path):
@@ -272,3 +203,124 @@ def test_silent_send_sets_disable_notification(monkeypatch):
     monkeypatch.delenv("DEAL_SILENT")
     icn_deals.send_telegram(["hi"])
     assert sent[1]["disable_notification"] is False and "message_thread_id" not in sent[1]
+
+
+# ── collecting round trips ──────────────────────────────────────────────────────────
+
+RT = RoundTripSettings(window=(date(2027, 2, 1), date(2027, 2, 1)), stay_min=3, stay_max=3, stays_by_dest={"PAR": (6, 6)})
+DESTS = ["TYO", "OSA", "BKK", "DAD", "TPE", "SIN", "PAR", "ROM"]
+
+
+def test_combos_are_one_per_route_and_stay_in_a_stable_order():
+    found = combos(RT, ["ICN"], DESTS)
+    assert [c.destination for c in found] == DESTS
+    assert found[6] == Combo("ICN", "PAR", "2027-02-01", "2027-02-07") and found[7].nights == 3
+
+
+class PricedProvider(TableProvider):
+    """Every search finds one fare, except for places listed in blocked."""
+
+    def __init__(self, blocked=()):
+        super().__init__({})
+        self.blocked = set(blocked)
+
+    async def search_flights(self, origin, destination, day, currency="KRW", single_ticket_only=False,
+                             expand_city=True, return_date=None):
+        self.asked.append((origin, destination, day, return_date))
+        if destination in self.blocked or origin in self.blocked:
+            from providers.base import FlightSearchError
+            raise FlightSearchError("blocked")
+        return [offer(origin, destination, 300000 if return_date else 160000, day=day)]
+
+
+async def test_collect_prices_the_next_combinations_and_cycles_through_all(tmp_path):
+    cursor = Cursor(tmp_path / "rotation.json")
+    settings = ScanSettings(origins=["ICN"], destinations=DESTS, hubs=[], dates=[], max_searches=6)
+    seen = []
+    for _ in range(5):
+        provider = PricedProvider()
+        result = await collect(Searcher(provider, settings), RT, ["ICN"], DESTS, cursor)
+        assert len(provider.asked) == 6 and len(result.priced) == 2    # 2 combinations x 3 searches
+        seen.append([c.destination for c, _ in result.priced])
+    assert seen[:4] == [["TYO", "OSA"], ["BKK", "DAD"], ["TPE", "SIN"], ["PAR", "ROM"]]
+    assert seen[4] == ["TYO", "OSA"] and result.total == 8           # a cycle is 4 runs
+
+
+async def test_a_blocked_combination_stays_at_the_cursor(tmp_path):
+    cursor = Cursor(tmp_path / "rotation.json")
+    settings = ScanSettings(origins=["ICN"], destinations=DESTS, hubs=[], dates=[], max_searches=6)
+    result = await collect(Searcher(PricedProvider(blocked={"OSA"}), settings), RT, ["ICN"], DESTS, cursor)
+    assert [c.destination for c, _ in result.priced] == ["TYO"] and result.next == 1 and cursor.load() == 1
+
+
+class PricedProviderWithStats(PricedProvider):
+    concurrency = 1
+
+    def stats(self):
+        from providers.base import ProviderStats
+        return ProviderStats(google_requests=len(self.asked))
+
+    async def close(self):
+        pass
+
+
+async def test_collect_only_never_calls_telegram(monkeypatch, tmp_path):
+    from tools import icn_deals
+    monkeypatch.setattr(icn_deals, "CURSOR_FILE", tmp_path / "rotation.json")
+    monkeypatch.setattr(icn_deals, "RUN_LOG", tmp_path / "runs.log")
+    monkeypatch.setattr(icn_deals, "PriceHistory", lambda rules=None: PriceHistory(tmp_path / "h.db", rules))
+    monkeypatch.setattr(icn_deals, "FastFlightsProvider", lambda: PricedProviderWithStats())
+    monkeypatch.setattr(icn_deals, "send_telegram", lambda chunks: pytest.fail("collect-only sent to Telegram"))
+    monkeypatch.setattr(icn_deals.httpx, "Client", lambda **kw: pytest.fail("collect-only opened an HTTP client"))
+    monkeypatch.setenv("STAY_NIGHTS", "3")
+    monkeypatch.setenv("COLLECT_SEARCHES_PER_RUN", "6")
+    monkeypatch.setenv("GOOGLE_REQUEST_INTERVAL", "0")
+    assert await icn_deals.collect_only() == 0
+    rows = PriceHistory(tmp_path / "h.db").conn.execute("SELECT trip, COUNT(*) FROM observations GROUP BY trip").fetchall()
+    assert dict(rows) == {"RT3": 2, "OW": 2}
+    log = (tmp_path / "runs.log").read_text()
+    assert "mode=collect" in log and "cursor=0->2 cycle=8" in log and "completed=yes" in log
+
+
+# ── round trips in the alert ────────────────────────────────────────────────────────
+
+def stored(price=865000, kind=ROUND_TRIP, hours_ago=5):
+    details = {"round_trip": 865000, "two_oneways": 1052247, "rt_out": {"airline": "Lufthansa", "flight": "LH719+LH1872"},
+               "out": {"price": 431400, "airline": "Etihad", "flight": "EY823+EY85"},
+               "back": {"price": 620847, "airline": "ITA", "flight": "AZ758"}}
+    return StoredTrip("ICN", "ROM", "RT6", "2027-02-01", "2027-02-07", price, "KRW", kind,
+                      NOW - timedelta(hours=hours_ago), details)
+
+
+def test_stored_round_trip_lines_say_how_old_they_are():
+    text = "\n".join(stored_trip_lines(1, stored(), NOW))
+    assert "2월 1일(월) → 2월 7일(일) · 6박 · 🕘 5시간 전 관측" in text
+    assert "왕복 1장" in text and "편도 2장이면 ₩1,052,247 → 왕복 1장이 ₩187,247 쌈" in text and "LH719+LH1872" in text
+    two = "\n".join(stored_trip_lines(1, stored(1052247, TWO_ONEWAYS, hours_ago=50), NOW))
+    assert "2일 전 관측" in two and "① 가는 편 ₩431,400 · Etihad(EY823+EY85)" in two
+    assert observed_ago(NOW - timedelta(minutes=10), NOW) == "방금 관측"
+
+
+def test_latest_round_trip_per_stay_skips_old_and_departed(tmp_path):
+    history = PriceHistory(tmp_path / "h.db")
+
+    def rt(price, depart="2027-02-01", trip="RT3"):
+        return Observation("ICN", "BKK", trip, depart, price, "KRW", "roundtrip", return_date="2027-02-04",
+                           details={"round_trip": price})
+
+    history.record(NOW - timedelta(days=2), [rt(400000)])
+    history.record(NOW - timedelta(hours=3), [rt(380000)])
+    history.record(NOW - timedelta(days=9), [rt(100000, trip="RT5")])                     # too old
+    history.record(NOW - timedelta(hours=1), [rt(1, depart="2027-01-19", trip="RT4")])     # already departed
+    (trip,) = history.latest_round_trips("ICN", "BKK", NOW)
+    assert trip.price == 380000 and trip.nights == 3 and trip.details == {"round_trip": 380000}
+    assert history.latest_round_trips("ICN", "TYO", NOW) == []
+
+
+def test_alert_shows_stored_round_trips_and_leaves_out_routes_without_any():
+    settings = ScanSettings(origins=["ICN"], destinations=["BKK", "ROM"], hubs=[], dates=["2027-02-01"])
+    routes = [RouteResult("ICN", "BKK", "2027-02-01", cheapest=offer("ICN", "BKK", 150000)),
+              RouteResult("ICN", "ROM", "2027-02-01", cheapest=offer("ICN", "ROM", 431400))]
+    text = scan_message(ScanResult(settings, routes), NOW, 8, RT, [stored()], {}, searches=8)
+    assert "⇄ 로마(ROM)" in text and "5시간 전 관측" in text and "⇄ 방콕(BKK)" not in text
+    assert "분할발권" not in text and "차단" not in text and "한도" not in text

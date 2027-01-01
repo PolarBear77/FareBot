@@ -7,6 +7,7 @@ the travel dates move forward every day. Why this rule is in README ("Cheaper th
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import statistics
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS observations (
     price REAL NOT NULL,
     currency TEXT NOT NULL,
     fare_kind TEXT NOT NULL,       -- oneway, roundtrip (one ticket) or two_oneways
-    airline TEXT
+    airline TEXT,
+    details TEXT                   -- round trips: JSON with both ways of booking, for the alert
 );
 CREATE INDEX IF NOT EXISTS observations_route ON observations (origin, destination, trip, currency, run_at);
 CREATE TABLE IF NOT EXISTS alerts (
@@ -80,6 +82,26 @@ class Observation:
     fare_kind: str
     return_date: Optional[str] = None
     airline: Optional[str] = None
+    details: Optional[dict] = None
+
+
+@dataclass
+class StoredTrip:
+    """A round trip as a collect run stored it, for the alert to show with its age."""
+    origin: str
+    destination: str
+    trip: str                      # RT3, RT6...
+    depart_date: str
+    return_date: str
+    price: float
+    currency: str
+    fare_kind: str
+    observed_at: datetime
+    details: dict
+
+    @property
+    def nights(self) -> int:
+        return int(self.trip[2:])
 
 
 @dataclass
@@ -118,6 +140,9 @@ class PriceHistory:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(observations)")}
+        if "details" not in columns:
+            self.conn.execute("ALTER TABLE observations ADD COLUMN details TEXT")
         with self.conn:  # rows from before round trips were keyed by stay length: "RT" -> "RT3"
             self.conn.execute("UPDATE observations SET trip = 'RT' || CAST(julianday(return_date) - "
                               "julianday(depart_date) AS INTEGER) WHERE trip = 'RT' AND return_date IS NOT NULL")
@@ -130,16 +155,24 @@ class PriceHistory:
         with self.conn:
             self.conn.executemany(
                 "INSERT INTO observations (run_at, origin, destination, trip, depart_date, return_date, price,"
-                " currency, fare_kind, airline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " currency, fare_kind, airline, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [(run_at.isoformat(timespec="seconds"), o.origin, o.destination, o.trip, o.depart_date,
-                  o.return_date, o.price, o.currency, o.fare_kind, o.airline) for o in observations])
+                  o.return_date, o.price, o.currency, o.fare_kind, o.airline,
+                  json.dumps(o.details, ensure_ascii=False) if o.details else None) for o in observations])
 
-    def last_checked(self, origin: str, destination: str, depart_date: str, return_date: str) -> Optional[str]:
-        """When this exact round trip was last priced, to rotate date combinations across runs."""
-        row = self.conn.execute(
-            "SELECT MAX(run_at) FROM observations WHERE origin=? AND destination=? AND trip LIKE 'RT%'"
-            " AND depart_date=? AND return_date=?", (origin, destination, depart_date, return_date)).fetchone()
-        return row[0]
+    def latest_round_trips(self, origin: str, destination: str, now: datetime,
+                           max_age_days: int = 7) -> list[StoredTrip]:
+        """The newest stored round trip per stay length for a route, if it's recent and hasn't departed."""
+        since = (now - timedelta(days=max_age_days)).isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            "SELECT trip, depart_date, return_date, price, currency, fare_kind, run_at, details FROM observations o"
+            " WHERE origin=? AND destination=? AND trip LIKE 'RT%' AND run_at >= ? AND depart_date > ?"
+            " AND run_at = (SELECT MAX(run_at) FROM observations i WHERE i.origin=o.origin"
+            " AND i.destination=o.destination AND i.trip=o.trip) ORDER BY trip",
+            (origin, destination, since, now.date().isoformat())).fetchall()
+        return [StoredTrip(origin, destination, trip, dep, ret, price, currency, kind,
+                           datetime.fromisoformat(run_at), json.loads(details) if details else {})
+                for trip, dep, ret, price, currency, kind, run_at, details in rows]
 
     def judge(self, origin: str, destination: str, trip: str, currency: str, price: float,
               now: datetime) -> Verdict:

@@ -9,9 +9,9 @@ from typing import Optional
 from bot.formatting import MAX_MESSAGE_LENGTH, link
 from providers.base import FlightOffer
 from providers.fast_flights import build_google_flights_url
-from services.icn_roundtrip import ROUND_TRIP, RoundTripResult, RoundTripRoute, round_trip_url
+from services.icn_roundtrip import ROUND_TRIP, round_trip_url
 from services.icn_scan import RouteResult, ScanResult
-from services.price_history import Verdict
+from services.price_history import StoredTrip, Verdict
 from services.split_ticket import RISK_LABELS_KO, Risk, SplitItinerary
 
 PLACE_NAMES_KO = {
@@ -141,39 +141,51 @@ def route_lines(index: int, route: RouteResult, verdict: Optional[Verdict] = Non
     return lines
 
 
-def round_trip_lines(index: int, route: RoundTripRoute, verdict: Optional[Verdict] = None) -> list[str]:
-    head = f"{index}. <b>{place(route.origin)} ⇄ {place(route.destination)}</b>"
-    trip = route.best
-    if trip is None:
-        return [head, "   조회한 날짜 조합에서 가격을 읽지 못함" if route.failed else "   이번 실행에서는 조회 안 함(검색 한도)"]
-    price, kind = trip.best
-    currency = (trip.round_trip or trip.outbound).currency
-    head += f" · {day_label(trip.depart_date)} → {day_label(trip.return_date)} · {trip.nights}박"
-    lines = [head]
-    rt, pair = trip.round_trip, trip.two_oneways
-    if kind == ROUND_TRIP:
-        lines.append(f"   💰 <b>{money(price, currency)}</b> · <b>왕복 1장</b> · 가는 편 {offer_line(rt, with_price=False)}")
+def observed_ago(observed: datetime, now: datetime) -> str:
+    """'방금 관측', '5시간 전 관측', '2일 전 관측': a stored round trip never reads as a live price."""
+    minutes = int((now - observed).total_seconds() // 60)
+    if minutes < 60:
+        return "방금 관측"
+    if minutes < 24 * 60:
+        return f"{minutes // 60}시간 전 관측"
+    return f"{minutes // (24 * 60)}일 전 관측"
+
+
+def _leg(leg: Optional[dict]) -> str:
+    if not leg:
+        return ""
+    airline = escape(leg.get("airline") or "항공사 미확인")
+    flight = f"({escape(leg['flight'])})" if leg.get("flight") else ""
+    return f"{airline}{flight}"
+
+
+def stored_trip_lines(index: int, trip: StoredTrip, now: datetime, verdict: Optional[Verdict] = None) -> list[str]:
+    """A round trip from the price history, with when it was priced."""
+    d, currency = trip.details, trip.currency
+    lines = [f"{index}. <b>{place(trip.origin)} ⇄ {place(trip.destination)}</b> · {day_label(trip.depart_date)} → "
+             f"{day_label(trip.return_date)} · {trip.nights}박 · 🕘 {observed_ago(trip.observed_at, now)}"]
+    rt, pair = d.get("round_trip"), d.get("two_oneways")
+    if trip.fare_kind == ROUND_TRIP:
+        lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>왕복 1장</b> · 가는 편 {_leg(d.get('rt_out'))}")
         if pair is not None:
-            lines.append(f"   ↔️ 편도 2장이면 {money(pair, currency)} → 왕복 1장이 {money(pair - price, currency)} 쌈")
-        else:
-            lines.append("   ↔️ 편도 2장 가격은 읽지 못해 비교 못 함")
+            lines.append(f"   ↔️ 편도 2장이면 {money(pair, currency)} → 왕복 1장이 {money(pair - trip.price, currency)} 쌈")
     else:
-        lines.append(f"   💰 <b>{money(price, currency)}</b> · <b>편도 2장</b>(따로 예약)")
-        lines.append(f"   ① 가는 편 {offer_line(trip.outbound)}")
-        lines.append(f"   ② 오는 편 {offer_line(trip.inbound)}")
-        if rt:
-            lines.append(f"   ↔️ 왕복 1장이면 {money(rt.price, currency)} → 편도 2장이 {money(rt.price - price, currency)} 쌈")
-    evidence = verdict_line(verdict, price, currency)
+        lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>편도 2장</b>(따로 예약)")
+        lines.append(f"   ① 가는 편 {money(d['out']['price'], currency)} · {_leg(d.get('out'))}")
+        lines.append(f"   ② 오는 편 {money(d['back']['price'], currency)} · {_leg(d.get('back'))}")
+        if rt is not None:
+            lines.append(f"   ↔️ 왕복 1장이면 {money(rt, currency)} → 편도 2장이 {money(rt - trip.price, currency)} 쌈")
+    evidence = verdict_line(verdict, trip.price, currency)
     if evidence:
         lines.append(evidence)
-    if kind == ROUND_TRIP:
-        url = round_trip_url(route.origin, route.destination, trip.depart_date, trip.return_date, currency)
+    if trip.fare_kind == ROUND_TRIP:
+        url = round_trip_url(trip.origin, trip.destination, trip.depart_date, trip.return_date, currency)
         lines.append(f"   🔗 {link('왕복 Google Flights에서 보기', url)}")
     else:
-        lines.append(f"   🔗 {link('가는 편', booking_url(trip.outbound, route.destination))} · "
-                     f"{link('오는 편', booking_url(trip.inbound, route.origin))}")
-    if len(route.trips) > 1:
-        lines.append(f"   ({len(route.trips)}개 날짜 조합 중 최저)")
+        out_url = build_google_flights_url(trip.origin, trip.destination, trip.depart_date, currency=currency)
+        back_url = build_google_flights_url(trip.destination, trip.origin, trip.return_date, currency=currency)
+        lines.append(f"   🔗 {link('가는 편', out_url.replace('hl=&', 'hl=ko&'))} · "
+                     f"{link('오는 편', back_url.replace('hl=&', 'hl=ko&'))}")
     return lines
 
 
@@ -205,26 +217,21 @@ def _stays_label(rt) -> str:
 
 
 def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optional[int] = None,
-                 round_trips: Optional[RoundTripResult] = None,
+                 rt_settings=None, stored_trips: Optional[list[StoredTrip]] = None,
                  verdicts: Optional[dict[tuple, Verdict]] = None, searches: Optional[int] = None) -> str:
     """The alert. What Google blocked or the budget left out is logged, not sent (the owner's choice):
-    round trips that weren't priced and a split search that didn't run are simply absent."""
+    routes with no stored round trip and a split search that didn't run are simply absent. Round trips
+    come from the collect runs' history, each labelled with its age."""
     s = result.settings
     verdicts = verdicts or {}
     origins = ", ".join(place(o) for o in s.origins)
     dates = ", ".join(day_label(d) for d in s.dates)
-    rt_settings = round_trips.settings if round_trips else None
     lines = [
         f"✈️ <b>{escape(origins)} 출발 항공권 최저가</b>",
         f"📅 편도 출발 {dates} · 성인 1명 · {escape(s.currency)}",
     ]
     if rt_settings and rt_settings.is_scan:
-        start, end = rt_settings.window
-        when = (day_label(start.isoformat()) if start == end
-                else f"{day_label(start.isoformat())}~{day_label(end.isoformat())} 사이")
-        lines.append(f"🔁 왕복 {_stays_label(rt_settings)} · 출발 {when}")
-    elif rt_settings:
-        lines.append("🔁 왕복 " + ", ".join(f"{day_label(d)}→{day_label(r)}" for d, r in rt_settings.pairs))
+        lines.append(f"🔁 왕복 {_stays_label(rt_settings)} · 하루 여러 번 나눠 조회한 최근 가격")
     lines += [f"🕘 조회 {sent_at:%Y-%m-%d %H:%M} (서울) · Google Flights 표시 가격", ""]
 
     deals = [(key, v) for key, v in verdicts.items() if v.is_new_deal]
@@ -248,12 +255,10 @@ def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optiona
         lines += route_lines(i, route, verdicts.get((route.origin, route.destination, "OW")))
     lines.append("")
 
-    priced = [r for r in (round_trips.routes if round_trips else []) if r.best]
-    if priced:
-        lines.append("🔁 <b>왕복 최저가</b> (왕복 1장과 편도 2장 중 싼 쪽)")
-        for i, route in enumerate(sorted(priced, key=lambda r: r.best.best[0]), 1):
-            key = (route.origin, route.destination, f"RT{route.best.nights}")
-            lines += round_trip_lines(i, route, verdicts.get(key))
+    if stored_trips:
+        lines.append("🔁 <b>왕복 최저가</b> (왕복 1장과 편도 2장 중 싼 쪽, 관측 시각 표시)")
+        for i, trip in enumerate(sorted(stored_trips, key=lambda t: t.price), 1):
+            lines += stored_trip_lines(i, trip, sent_at, verdicts.get((trip.origin, trip.destination, trip.trip)))
         lines.append("")
 
     if result.splits_searched:

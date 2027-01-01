@@ -170,47 +170,48 @@ under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two sep
   Leave at least 10 minutes between runs; after a run full of blocks, an hour or more.
 - Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
 
-### Search budget
+### Search budget and collect runs
 
 Google Flights answers a burst of requests from one address with its `/sgsync` check, and a run that hits it
-loses everything after. So one run sends at most `MAX_SEARCHES_PER_RUN` searches (16 by default), one at a
-time, 6 s apart, and is sized to finish inside that.
-
-How 16 was picked (measured 2027-01-01, one home IP):
+loses everything after. Measured on one home IP (2027-01-01 and 02), a session got this many requests through
+before the check:
 
 | Session | Requests before `/sgsync` |
 | --- | --- |
-| 03:00 run, IP rested | 27 sent, blocked only on the first request |
-| 14:07 run, after a pause | about 20 |
-| 15:36 probe, sequential 6 s apart, IP busy from a day of testing | 7, then blocked again right after the pause |
+| 01-01 03:00 | about 27, once (never repeated) |
+| 01-01 daytime runs (11:37, 12:14, 14:04) | 2 to 7 |
+| 01-01 15:36 probe, one at a time 6 s apart | 7 |
+| 01-01 19:36, after 4 h rest | 4 |
+| 01-02 03:00 | 12 of 16, with 3 blocks |
 
-27 is the best case and 7 the worst (after about 230 requests of testing that day; a daily run won't do that).
-16 leaves about 40% margin on the rested figure. If a daily run logs `blocks=` above 0, lower it.
+So no single run can cover everything, at any hour. Instead the work is split into small sessions:
 
-A run spends the budget in order: one-way fares for every destination, then round trips, then the split-ticket
-legs. When it runs out, the rest is skipped quietly: the alert shows what was found and leaves the rest out
-(no "blocked" or "budget" notes are sent). Each run ends with one log line,
-`RUN SUMMARY searches_sent=… blocks=… completed=yes|no`, also appended to `data/icn_runs.log`, which is
-where to look. The daily run is at 03:00 (Google allowed the most then) and posts silently (`DEAL_SILENT=1`).
+- **The 03:00 run** (`python -m tools.icn_deals`) is the only one that sends. It prices the 8 one-way fares
+  (`MAX_SEARCHES_PER_RUN=8`) and builds the round-trip section from the latest stored observation of each
+  route, labelled with its age ("5시간 전 관측") so nothing reads as a live price. A route with no stored round
+  trip from the last 7 days is left out.
+- **Collect runs** (`python -m tools.icn_deals --collect-only`) price round trips into the history and never
+  touch Telegram. Each takes the next combinations from a rotation cursor (`data/icn_rotation.json`) and
+  moves it on: `COLLECT_SEARCHES_PER_RUN=6` is 2 round trips (3 searches each: the round-trip ticket and
+  both one-ways). With 8 destinations there are 8 (route, stay) combinations, so a full cycle is 4 collect
+  runs; 4 collect runs a day price every route once a day. A combination Google blocks stays at the cursor
+  and is tried first next time.
+- Every run appends `RUN SUMMARY mode=send|collect searches_sent=… blocks=… completed=yes|no` to
+  `data/icn_runs.log`. Blocks and budget never appear in the alert.
 
-With the defaults (8 destinations, 16 searches): 8 one-way fares, 4 round trips (2 searches each) and no split
-search. The split search only runs with a bigger budget or fewer destinations.
+The split-ticket search runs only if the 03:00 run has budget left after the one-way fares, which with the
+defaults it doesn't.
 
 ### Round trips
 
 `STAY_NIGHTS=3` with `STAY_NIGHTS_BY_DEST=PAR:6,ROM:6`: a 3-night trip to each Asian destination and 6 nights to
-Europe, leaving on the one-way search day (30 days out). For each it prices one round-trip ticket **and** two
-one-way tickets, shows the cheaper and says which (왕복 1장 / 편도 2장). Leaving on the one-way day means the
-outbound one-way is already searched, so a round trip costs 2 searches instead of 3.
+Europe, leaving on the one-way search day (30 days out, moving forward daily). Each is priced as one round-trip
+ticket **and** as two one-way tickets; the alert shows the cheaper and says which (왕복 1장 / 편도 2장).
 
-Why so narrow: the earlier 3–7 nights over 40 departure days was 1,600 date pairs, and no run came close to
-finishing it. A route's baseline needs the *same kind* of trip observed day after day, so one stay length per
+Why so narrow: a route's baseline needs the *same kind* of trip observed day after day, so one stay length per
 destination (3 nights is the usual short Asian trip; a 3-night Europe trip isn't a real trip) and one
-departure day that moves forward daily give each route one comparable observation per day.
-
-When the budget covers only some destinations, they take turns, starting from a different one each day.
-Wider windows still work (`DEPART_WINDOW`, `DEPART_WINDOW_DAYS`, `STAY_NIGHTS=3-5`, or explicit
-`DEPART_DATES` + `RETURN_DATES`); they're ranked never-priced first, then Thu/Fri/Sat out and Sun/Mon back.
+departure day give each route one comparable observation per cycle. The earlier 3–7 nights over 40 departure
+days was 1,600 date pairs.
 
 ### Destinations
 
@@ -251,11 +252,10 @@ Why this rule:
 - **All travel dates together.** The owner asked whether a route is cheap compared with usual, not one date;
   and one run sees only a few dates per route, so per-date history would take months to fill.
 - **Nothing before 7 days and 7 observations.** Until then the alert says "기준선 수집 중(n일째)" and judges
-  nothing. A week is one full cycle of departure weekdays, since the travel date moves a day each run. With
-  a daily run from 2027-01-01 and the defaults, one-way fares are judged from 2027-01-08. Round trips need
-  7 days on which *that route* was priced; taking turns (4 of 8 a day), that's 2027-01-12 for Tokyo, Osaka
-  and Bangkok through 2027-01-17 for Paris and Rome. With 5 destinations every round trip fits daily, and
-  they'd be judged from about 2027-01-08 too.
+  nothing. A week is one full cycle of departure weekdays, since the travel date moves a day each run.
+  One-way fares are judged from the 2027-01-08 alert. A round trip is judged against what was known when it
+  was priced; with 4 collect runs a day completing, the first judged round trips are those priced on
+  2027-01-08 (shown in the 01-09 alert), Rome's a day later. Days a collect run is blocked push this back.
 - **Round trips are judged per stay length** (`RT3`, `RT6` in the history): a 6-night Paris trip is never
   compared with a 3-night one.
 - **This run never moves its own baseline**, so a cheap fare can't lower the bar it is measured against.

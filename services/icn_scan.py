@@ -51,7 +51,7 @@ class ScanSettings:
     rules: TransferRules = field(default_factory=TransferRules)
     hubs_per_destination: int = 2   # onward legs searched per destination, the cheapest first legs
     min_saving: float = 10000.0      # a split must beat the single ticket by at least this much
-    max_searches: int = 16           # searches one run may send, at most (MAX_SEARCHES_PER_RUN, see README)
+    max_searches: int = 8            # searches one run may send, at most (MAX_SEARCHES_PER_RUN, see README)
     concurrency: int = 1
     retries: int = 2                 # a search blocked by Google's rate limit waits out the pause and retries
     max_blocks: int = 3              # after this many rate-limit pauses in one run, send no more searches
@@ -82,7 +82,7 @@ class ScanSettings:
             rules=rules,
             hubs_per_destination=_int("SPLIT_HUBS_PER_DESTINATION", 2),
             min_saving=_float("SPLIT_MIN_SAVING", 10000.0),
-            max_searches=_int("MAX_SEARCHES_PER_RUN", _int("MAX_GOOGLE_SEARCHES", 16)),
+            max_searches=_int("MAX_SEARCHES_PER_RUN", 8),
             max_blocks=_int("MAX_GOOGLE_BLOCKS", 3),
             interval=_float("GOOGLE_REQUEST_INTERVAL", 6.0),
             concurrency=_int("GOOGLE_CONCURRENCY", 1),
