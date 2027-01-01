@@ -168,6 +168,7 @@ under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two sep
   the rate-limit pause and retries twice first. After 3 blocks in one run (`MAX_GOOGLE_BLOCKS`) no more
   searches are sent and the alert says how many were left out. Requests start 4 s apart
   (`GOOGLE_REQUEST_INTERVAL`). Leave at least 10 minutes between runs; after a run full of blocks, longer.
+  If Google blocked every round trip, nothing is posted either.
 - Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
 
 ### Round trips
@@ -178,8 +179,10 @@ too (`DEPART_DATES` with `RETURN_DATES`). For each pair it prices one round-trip
 tickets, shows the cheaper and says which (왕복 1장 / 편도 2장).
 
 That's far more pairs than one run may search (3-7 nights over 40 days is 200 pairs per destination, up to
-3 searches each), so the round trips get whatever `MAX_GOOGLE_SEARCHES` the one-way scan left over, and the
-pairs are ranked: never priced first, then longest since priced (from the price history, so each day's run
+3 searches each). A run searches in this order: the single one-way tickets, then round trips, then the
+split-ticket legs, because Google tends to stop a run after a few dozen requests and whatever runs last is
+what gets cut. The round trips get `MAX_GOOGLE_SEARCHES` minus the single tickets minus what the split legs
+need at most (about 28 of 60 with the defaults), and the pairs are ranked: never priced first, then longest since priced (from the price history, so each day's run
 covers new dates), then Thu/Fri/Sat departures coming back Sun/Mon, then the earliest. Destinations take
 turns. When the budget cuts the list, the alert says how many pairs it saw out of how many.
 
