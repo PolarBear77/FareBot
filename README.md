@@ -166,7 +166,7 @@ under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two sep
   single ticket, and warns that a missed connection on separate tickets isn't the airline's problem.
 - Nothing is sent when most routes couldn't be searched (Google's `/sgsync` check); a blocked search waits out
   the rate-limit pause and retries twice first. After 3 blocks in one run (`MAX_GOOGLE_BLOCKS`) no more
-  searches are sent and the alert says how many were left out. Requests start 1.5 s apart
+  searches are sent and the alert says how many were left out. Requests start 4 s apart
   (`GOOGLE_REQUEST_INTERVAL`). Leave at least 10 minutes between runs; after a run full of blocks, longer.
 - Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
 

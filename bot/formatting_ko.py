@@ -268,9 +268,10 @@ def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optiona
         lines.append(f"⚠️ Google이 조회를 계속 막아서(/sgsync) {blocked}건은 보내지 않고 멈췄습니다. "
                      "빠진 노선은 다음 실행에서 다시 봅니다.")
     if round_trips and round_trips.truncated:
-        lines.append(f"⚠️ 검색 한도(MAX_GOOGLE_SEARCHES={s.max_searches})에 걸려 왕복 날짜 조합 "
-                     f"{round_trips.candidates}개 중 {round_trips.planned}개만 봤습니다. "
-                     "다음 실행은 아직 안 본 조합부터 봅니다.")
+        priced = sum(len(r.trips) for r in round_trips.routes)
+        lines.append(f"⚠️ 검색 한도(MAX_GOOGLE_SEARCHES={s.max_searches}) 때문에 왕복 날짜 조합 "
+                     f"{round_trips.candidates}개 중 {round_trips.planned}개만 조회했고, 그중 {priced}개에서 가격을 "
+                     "읽었습니다. 다음 실행은 아직 가격을 못 본 조합부터 봅니다.")
     return "\n".join(lines)
 
 

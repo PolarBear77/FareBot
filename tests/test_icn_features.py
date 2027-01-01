@@ -201,4 +201,4 @@ def test_message_reports_truncated_round_trips_and_collecting_baseline(tmp_path)
                          candidates=140, planned=9)
     verdict = PriceHistory(tmp_path / "h.db").judge("ICN", "BKK", "OW", "KRW", 150000, NOW)
     text = scan_message(ScanResult(settings, [route]), NOW, 20, rt, {("ICN", "BKK", "OW"): verdict}, searches=60)
-    assert "왕복 날짜 조합 140개 중 9개만 봤습니다" in text and "기준선 수집 중(1일째)" in text
+    assert "왕복 날짜 조합 140개 중 9개만 조회했고, 그중 0개에서 가격을" in text and "기준선 수집 중(1일째)" in text

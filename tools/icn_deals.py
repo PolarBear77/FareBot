@@ -112,7 +112,8 @@ async def run(dry_run: bool) -> int:
 
     verdicts = judge(history, result, round_trips, now)
     history.record(now, observations(result, round_trips))
-    text = scan_message(result, now, google_requests, round_trips, verdicts, searches=searcher.used,
+    text = scan_message(result, now, google_requests, round_trips, verdicts,
+                        searches=searcher.used - searcher.blocked_skips,
                         skipped=searcher.skipped, blocked=searcher.blocked_skips)
     chunks = split_message(text)
     print("\n\n".join(chunks))
