@@ -135,6 +135,7 @@ def seed(history, prices, days, trip="OW"):
 
 def test_no_judgement_until_enough_days_and_observations(tmp_path):
     history = PriceHistory(tmp_path / "h.db", DealRules(min_days=5, min_observations=10))
+    assert DealRules() == DealRules(min_days=7, min_observations=7)
     seed(history, [200000] * 9, days=4)
     verdict = history.judge("ICN", "BKK", "OW", "KRW", 50000, NOW)
     assert verdict.status == "collecting" and verdict.day_number == 5 and verdict.observations == 9
@@ -193,12 +194,59 @@ def test_round_trip_lines_say_which_way_is_cheaper():
     assert "2월 5일(금) → 2월 8일(월) · 3박" in text and "hl=ko" in text
 
 
-def test_message_reports_truncated_round_trips_and_collecting_baseline(tmp_path):
+def test_message_leaves_out_what_was_not_searched_and_never_mentions_blocks(tmp_path):
     from services.icn_roundtrip import RoundTripResult
-    settings = ScanSettings(origins=["ICN"], destinations=["BKK"], hubs=[], dates=["2027-02-05"])
+    settings = ScanSettings(origins=["ICN"], destinations=["BKK", "PAR"], hubs=[], dates=["2027-02-05"])
     route = RouteResult("ICN", "BKK", "2027-02-05", cheapest=offer("ICN", "BKK", 150000))
-    rt = RoundTripResult(RoundTripSettings(window=(date(2027, 2, 1), date(2027, 2, 28))), [RoundTripRoute("ICN", "BKK")],
-                         candidates=140, planned=9)
+    priced = RoundTripRoute("ICN", "BKK")
+    priced.trips = [TripPrice("2027-02-05", "2027-02-08", round_trip=offer("ICN", "BKK", 300000))]
+    rt = RoundTripResult(RoundTripSettings(window=(date(2027, 2, 5), date(2027, 2, 5)), stay_min=3, stay_max=3,
+                                           stays_by_dest={"PAR": (6, 6)}),
+                         [priced, RoundTripRoute("ICN", "PAR")], candidates=2, planned=1)
     verdict = PriceHistory(tmp_path / "h.db").judge("ICN", "BKK", "OW", "KRW", 150000, NOW)
-    text = scan_message(ScanResult(settings, [route]), NOW, 20, rt, {("ICN", "BKK", "OW"): verdict}, searches=60)
-    assert "왕복 날짜 조합 140개 중 9개만 조회했고, 그중 0개에서 가격을" in text and "기준선 수집 중(1일째)" in text
+    text = scan_message(ScanResult(settings, [route]), NOW, 20, rt, {("ICN", "BKK", "OW"): verdict}, searches=16)
+    assert "기준선 수집 중(1일째)" in text and "🔁 왕복 3박, PAR 6박 · 출발 2월 5일(금)" in text
+    assert "⇄ 방콕(BKK)" in text and "⇄ 파리(PAR)" not in text          # not priced: left out
+    assert "분할발권" not in text                                          # split search didn't run
+    assert "차단" not in text and "한도" not in text and "sgsync" not in text
+
+
+def test_stays_per_destination_and_departure_on_the_one_way_day(monkeypatch):
+    monkeypatch.setenv("STAY_NIGHTS", "3")
+    monkeypatch.setenv("STAY_NIGHTS_BY_DEST", "PAR:6,rom:6")
+    monkeypatch.setenv("DEPART_DAYS_AHEAD", "30")
+    monkeypatch.setattr("services.icn_roundtrip.today_local", lambda: date(2027, 1, 2))
+    rt = RoundTripSettings.from_env()
+    assert rt.window == (date(2027, 2, 1), date(2027, 2, 1))
+    assert rt.candidates("BKK") == [("2027-02-01", "2027-02-04")]
+    assert rt.candidates("ROM") == [("2027-02-01", "2027-02-07")]
+
+
+async def test_round_trips_reuse_the_one_way_search_and_rotate_destinations():
+    provider = TableProvider({})
+    settings = ScanSettings(origins=["ICN"], destinations=["A", "B", "C", "D"], hubs=[], dates=[], max_searches=8)
+    searcher = Searcher(provider, settings)
+    for dest in ["AAA", "BBB", "CCC", "DDD"]:                 # the one-way scan already searched these
+        await searcher.search("ICN", dest, "2027-02-01")
+    rt = RoundTripSettings(window=(date(2027, 2, 1), date(2027, 2, 1)), stay_min=3, stay_max=3)
+    dests = ["AAA", "BBB", "CCC", "DDD"]
+    day1 = await scan_round_trips(searcher, rt, ["ICN"], dests, lambda *a: None, today=date(2027, 1, 1))
+    assert day1.planned == 2 and searcher.used == 8          # 2 searches each: round trip + one-way back
+    first = {a[1] for a in provider.asked[4:] if a[0] == "ICN"}
+    searcher2 = Searcher(TableProvider({}), settings)
+    for dest in dests:
+        await searcher2.search("ICN", dest, "2027-02-01")
+    await scan_round_trips(searcher2, rt, ["ICN"], dests, lambda *a: None, today=date(2027, 1, 2))
+    second = {a[1] for a in searcher2.provider.asked[4:] if a[0] == "ICN"}
+    assert len(first) == 2 and len(second) == 2 and first != second
+
+
+def test_old_round_trip_rows_are_keyed_by_stay_length(tmp_path):
+    import sqlite3
+    path = tmp_path / "h.db"
+    PriceHistory(path).record(NOW - timedelta(days=1), [
+        Observation("ICN", "BKK", "RT", "2027-02-05", 300000, "KRW", "roundtrip", return_date="2027-02-08")])
+    rows = sqlite3.connect(path).execute("SELECT trip FROM observations").fetchall()
+    assert rows == [("RT",)]
+    PriceHistory(path)   # opening it again migrates
+    assert sqlite3.connect(path).execute("SELECT trip FROM observations").fetchall() == [("RT3",)]

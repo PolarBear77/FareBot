@@ -2,7 +2,7 @@
 
     python -m tools.icn_deals                  # search, then send to DEAL_CHAT_ID (General topic unless DEAL_TOPIC_ID)
     python -m tools.icn_deals --dry-run        # search and print the message, send nothing
-    python -m tools.icn_deals dest list        # the destination list (also /icn in the bot)
+    python -m tools.icn_deals dest list        # the destination list (the way to manage it; the bot isn't run)
     python -m tools.icn_deals dest add DAD FUK
     python -m tools.icn_deals dest remove ROM
 
@@ -53,12 +53,6 @@ def send_telegram(chunks: list[str]) -> list[int]:
     return ids
 
 
-def split_reserve(settings: ScanSettings) -> int:
-    """Searches the split legs need at most: each hub's first leg, then the onward legs worth trying."""
-    per_leg = len(settings.hubs) + len(settings.destinations) * settings.hubs_per_destination
-    return per_leg * len(settings.dates) * len(settings.origins)
-
-
 def observations(result, round_trips) -> list[Observation]:
     """What this run saw: the shown one-way fare per route and day, and every priced round trip."""
     out = []
@@ -71,7 +65,8 @@ def observations(result, round_trips) -> list[Observation]:
         for trip in route.trips:
             price, kind = trip.best
             offer = trip.outbound if kind == TWO_ONEWAYS else trip.round_trip
-            out.append(Observation(route.origin, route.destination, "RT", trip.depart_date, price, offer.currency,
+            out.append(Observation(route.origin, route.destination, f"RT{trip.nights}", trip.depart_date, price,
+                                   offer.currency,
                                    kind, return_date=trip.return_date, airline=offer.airline))
     return out
 
@@ -87,8 +82,9 @@ def judge(history: PriceHistory, result, round_trips, now) -> dict:
         trip = route.best
         if trip:
             currency = (trip.round_trip or trip.outbound).currency
-            verdicts[(route.origin, route.destination, "RT")] = history.judge(
-                route.origin, route.destination, "RT", currency, trip.best[0], now)
+            trip_key = f"RT{trip.nights}"  # a route's round trips are judged per stay length
+            verdicts[(route.origin, route.destination, trip_key)] = history.judge(
+                route.origin, route.destination, trip_key, currency, trip.best[0], now)
     return verdicts
 
 
@@ -107,39 +103,40 @@ async def run(dry_run: bool) -> int:
     round_trips = None
 
     async def price_round_trips() -> None:
-        # Ahead of the split legs: see services/icn_scan.scan. The round trips get the budget the
-        # split legs will need held back, so the splits still run when Google lets the run finish.
+        # Between the one-way fares and the split legs (services/icn_scan.scan): the round trips take
+        # what the budget has left, and the split search gets whatever remains after them, often nothing.
         nonlocal round_trips
         if rt_settings:
-            reserve = min(searcher.left(), split_reserve(settings))
-            searcher.limit -= reserve
             round_trips = await scan_round_trips(searcher, rt_settings, settings.origins, settings.destinations,
                                                  history.last_checked)
-            searcher.limit += reserve
 
     try:
         result = await scan(provider, settings, searcher=searcher, before_splits=price_round_trips)
     finally:
         await provider.close()
-    google_requests = provider.stats().google_requests
-    logger.info(f"{searcher.used} searches, {google_requests} Google requests, {searcher.skipped} over budget, "
-                f"{searcher.blocked_skips} not sent after repeated blocks")
+    stats = provider.stats()
+    google_requests = stats.google_requests
+    sent = searcher.used - searcher.blocked_skips
+    failed_searches = sum(1 for r in result.routes if r.error)
+    rt_priced = sum(1 for r in round_trips.routes if r.best) if round_trips else 0
+    rt_total = len(round_trips.routes) if round_trips else 0
+    completed = stats.rate_limit_pauses == 0 and searcher.blocked_skips == 0 and failed_searches == 0
+    # The run's own record; none of this goes to Telegram.
+    logger.info(f"RUN SUMMARY searches_sent={sent} budget={settings.max_searches} google_requests={google_requests} "
+                f"blocks={stats.rate_limit_pauses} not_sent_after_blocks={searcher.blocked_skips} "
+                f"over_budget={searcher.skipped} oneway={len(result.routes) - failed_searches}/{len(result.routes)} "
+                f"roundtrips={rt_priced}/{rt_total} splits={'searched' if result.splits_searched else 'skipped'} "
+                f"completed={'yes' if completed else 'no'}")
 
     verdicts = judge(history, result, round_trips, now)
     history.record(now, observations(result, round_trips))
-    text = scan_message(result, now, google_requests, round_trips, verdicts,
-                        searches=searcher.used - searcher.blocked_skips,
-                        skipped=searcher.skipped, blocked=searcher.blocked_skips)
+    text = scan_message(result, now, google_requests, round_trips, verdicts, searches=sent)
     chunks = split_message(text)
     print("\n\n".join(chunks))
 
-    failed = sum(1 for r in result.routes if r.error)
-    if failed * 2 > len(result.routes):
+    if failed_searches * 2 > len(result.routes):
         # Most of the alert would be "조회 실패": Google is blocking, so try again later instead of posting it.
-        logger.error(f"{failed} of {len(result.routes)} routes couldn't be searched; not sending")
-        return 2
-    if round_trips and round_trips.planned and not any(r.trips for r in round_trips.routes) and searcher.blocked_skips:
-        logger.error("Google blocked every round trip; not sending an alert without them")
+        logger.error(f"{failed_searches} of {len(result.routes)} routes couldn't be searched; not sending")
         return 2
     new_deals = {key: v for key, v in verdicts.items() if v.is_new_deal}
     if dry_run:

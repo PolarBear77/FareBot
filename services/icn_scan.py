@@ -51,11 +51,11 @@ class ScanSettings:
     rules: TransferRules = field(default_factory=TransferRules)
     hubs_per_destination: int = 2   # onward legs searched per destination, the cheapest first legs
     min_saving: float = 10000.0      # a split must beat the single ticket by at least this much
-    max_searches: int = 60           # Google requests one run may send, at most
-    concurrency: int = 2
+    max_searches: int = 16           # searches one run may send, at most (MAX_SEARCHES_PER_RUN, see README)
+    concurrency: int = 1
     retries: int = 2                 # a search blocked by Google's rate limit waits out the pause and retries
     max_blocks: int = 3              # after this many rate-limit pauses in one run, send no more searches
-    interval: float = 0.0            # seconds between two Google requests; from_env makes it 4
+    interval: float = 0.0            # seconds between two Google requests; from_env makes it 6
 
     @classmethod
     def from_env(cls) -> "ScanSettings":
@@ -82,9 +82,10 @@ class ScanSettings:
             rules=rules,
             hubs_per_destination=_int("SPLIT_HUBS_PER_DESTINATION", 2),
             min_saving=_float("SPLIT_MIN_SAVING", 10000.0),
-            max_searches=_int("MAX_GOOGLE_SEARCHES", 60),
+            max_searches=_int("MAX_SEARCHES_PER_RUN", _int("MAX_GOOGLE_SEARCHES", 16)),
             max_blocks=_int("MAX_GOOGLE_BLOCKS", 3),
-            interval=_float("GOOGLE_REQUEST_INTERVAL", 4.0),
+            interval=_float("GOOGLE_REQUEST_INTERVAL", 6.0),
+            concurrency=_int("GOOGLE_CONCURRENCY", 1),
         )
 
 
@@ -107,6 +108,7 @@ class ScanResult:
     searches: int = 0
     split_pairs_checked: int = 0    # (hub, destination) onward legs that were searched
     skipped_for_budget: int = 0
+    splits_searched: bool = False   # False when the budget ran out before the split search
 
 
 class Searcher:
@@ -216,6 +218,9 @@ async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep, searcher: 
     if before_splits:
         await before_splits()
 
+    if searcher.left() <= 0:
+        return _finish(result, searcher)  # no budget left: the split search is skipped, quietly
+    result.splits_searched = True
     for day, origin, routes in batches:
         hubs = [h for h in settings.hubs if not same_city(h, origin)]
         first_legs = await asyncio.gather(*(search(origin, h, day) for h in hubs))
@@ -245,6 +250,10 @@ async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep, searcher: 
         for route in routes:
             route.splits.sort(key=lambda sp: sp.total)
 
+    return _finish(result, searcher)
+
+
+def _finish(result: ScanResult, searcher: Searcher) -> ScanResult:
     result.searches = searcher.used
     result.skipped_for_budget = searcher.skipped
     return result

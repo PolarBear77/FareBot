@@ -1,16 +1,18 @@
 """Round trips from Incheon: one round-trip ticket against two one-way tickets, whichever is cheaper.
 
 Two ways to say which trips: explicit pairs (DEPART_DATES with RETURN_DATES, matched in order), or a stay
-length scan (STAY_NIGHTS=3-7 over DEPART_WINDOW or DEPART_WINDOW_DAYS), which is how deals are found.
-A scan makes far more date pairs than one run may search, so they are ranked and cut to the search
-budget the one-way scan left over:
+length (STAY_NIGHTS, with STAY_NIGHTS_BY_DEST overrides such as PAR:6) departing on the one-way search day,
+or over DEPART_WINDOW / DEPART_WINDOW_DAYS when those are set. Departing on the one-way day means the
+outbound one-way is a search the run already made, so a round trip costs 2 searches, not 3.
 
-1. Pairs never priced come first, then the ones priced longest ago (from the price history), so runs on
-   consecutive days cover different dates instead of repeating the first few.
+When a window holds more pairs than the budget allows, they are ranked:
+
+1. Pairs never priced come first, then the ones priced longest ago (from the price history).
 2. Then pairs that cost fewer days off: leaving Thu/Fri/Sat, coming back Sun/Mon.
 3. Then the earliest departure, then the shortest stay.
 
-Destinations take turns, so each gets its best-ranked pair before any gets a second.
+Destinations take turns, starting from a different one each day, so when the budget covers only some of
+them, each still gets priced on most days.
 """
 from __future__ import annotations
 
@@ -31,26 +33,39 @@ ROUND_TRIP = "roundtrip"       # one round-trip ticket
 TWO_ONEWAYS = "two_oneways"    # an outbound and a return one-way, booked separately
 
 
+def parse_stay(text: str) -> tuple[int, int]:
+    low, _, high = text.strip().partition("-")
+    stay_min, stay_max = int(low), int(high or low)
+    if not 1 <= stay_min <= stay_max <= 30:
+        raise ValueError(f"stay '{text}' must be like 3 or 3-5 (1 to 30 nights)")
+    return stay_min, stay_max
+
+
 @dataclass
 class RoundTripSettings:
     pairs: list[tuple[str, str]] = field(default_factory=list)   # explicit (depart, return)
     window: Optional[tuple[date, date]] = None                   # departure days for a stay scan
     stay_min: int = 3
-    stay_max: int = 7
+    stay_max: int = 3
+    stays_by_dest: dict[str, tuple[int, int]] = field(default_factory=dict)   # PAR -> (6, 6)
     compare_oneway: bool = True
 
     @property
     def is_scan(self) -> bool:
         return self.window is not None
 
-    def candidates(self) -> list[tuple[str, str]]:
+    def stays(self, destination: str) -> tuple[int, int]:
+        return self.stays_by_dest.get(destination.upper(), (self.stay_min, self.stay_max))
+
+    def candidates(self, destination: str = "") -> list[tuple[str, str]]:
         if not self.is_scan:
             return list(self.pairs)
         start, end = self.window
+        stay_min, stay_max = self.stays(destination)
         out = []
         day = start
         while day <= end:
-            for nights in range(self.stay_min, self.stay_max + 1):
+            for nights in range(stay_min, stay_max + 1):
                 out.append((day.isoformat(), (day + timedelta(days=nights)).isoformat()))
             day += timedelta(days=1)
         return out
@@ -74,22 +89,27 @@ class RoundTripSettings:
         stay = os.getenv("STAY_NIGHTS", "").strip()
         if not stay:
             return None
-        low, _, high = stay.partition("-")
-        stay_min, stay_max = int(low), int(high or low)
-        if not 1 <= stay_min <= stay_max <= 30:
-            raise ValueError(f"STAY_NIGHTS={stay} must be like 3-7 (1 to 30 nights)")
+        stay_min, stay_max = parse_stay(stay)
+        by_dest = {}
+        for item in os.getenv("STAY_NIGHTS_BY_DEST", "").split(","):
+            if item.strip():
+                code, _, nights = item.partition(":")
+                by_dest[code.strip().upper()] = parse_stay(nights)
         window = os.getenv("DEPART_WINDOW", "").strip()
         if window:
             first, _, last = window.partition("..")
             start, end = date.fromisoformat(first), date.fromisoformat(last or first)
         else:
-            low_days, _, high_days = os.getenv("DEPART_WINDOW_DAYS", "21-60").partition("-")
+            # By default the round trip leaves on the one-way search day, whose outbound search it reuses.
+            ahead = os.getenv("DEPART_DAYS_AHEAD", "30").split(",")[0].strip() or "30"
+            low_days, _, high_days = (os.getenv("DEPART_WINDOW_DAYS", "").strip() or f"{ahead}-{ahead}").partition("-")
             today = today_local()
             start = today + timedelta(days=int(low_days))
             end = today + timedelta(days=int(high_days or low_days))
         if end < start:
             raise ValueError("the departure window ends before it starts")
-        return cls(window=(start, end), stay_min=stay_min, stay_max=stay_max, compare_oneway=compare)
+        return cls(window=(start, end), stay_min=stay_min, stay_max=stay_max, stays_by_dest=by_dest,
+                   compare_oneway=compare)
 
 
 @dataclass
@@ -171,13 +191,20 @@ def round_trip_url(origin: str, destination: str, depart: str, ret: str, currenc
 
 
 async def scan_round_trips(searcher, settings: RoundTripSettings, origins: list[str], destinations: list[str],
-                           last_checked: Callable[[str, str, str, str], Optional[str]]) -> RoundTripResult:
+                           last_checked: Callable[[str, str, str, str], Optional[str]],
+                           today: Optional[date] = None) -> RoundTripResult:
     """Price as many ranked date pairs as the searcher's remaining budget allows (see module docstring)."""
     routes = [RoundTripRoute(o, d) for o in origins for d in destinations if not same_city(o, d)]
-    candidates = settings.candidates()
-    queues = {id(r): rank(candidates, lambda dep, ret, r=r: last_checked(r.origin, r.destination, dep, ret))
+    queues = {id(r): rank(settings.candidates(r.destination),
+                          lambda dep, ret, r=r: last_checked(r.origin, r.destination, dep, ret))
               for r in routes}
-    result = RoundTripResult(settings, routes, candidates=len(candidates) * len(routes))
+    result = RoundTripResult(settings, routes, candidates=sum(len(q) for q in queues.values()))
+    # Start from a different destination each day, so a budget that covers only some still reaches all.
+    if routes:
+        shift = (today or today_local()).toordinal() % len(routes)
+        turn_order = routes[shift:] + routes[:shift]
+    else:
+        turn_order = []
 
     def keys(route: RoundTripRoute, dep: str, ret: str) -> list[tuple]:
         out = [(route.origin, route.destination, dep, ret)]
@@ -189,9 +216,12 @@ async def scan_round_trips(searcher, settings: RoundTripSettings, origins: list[
     reserved: set[tuple] = set()
     budget = searcher.left()
     full = False
-    for turn in range(len(candidates)):
-        for route in routes:
-            dep, ret = queues[id(route)][turn]
+    for turn in range(max((len(q) for q in queues.values()), default=0)):
+        for route in turn_order:
+            queue = queues[id(route)]
+            if turn >= len(queue):
+                continue
+            dep, ret = queue[turn]
             new = [k for k in keys(route, dep, ret) if k not in reserved and searcher.would_cost(k)]
             if len(new) > budget:
                 full = True

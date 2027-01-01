@@ -172,7 +172,8 @@ def round_trip_lines(index: int, route: RoundTripRoute, verdict: Optional[Verdic
     else:
         lines.append(f"   🔗 {link('가는 편', booking_url(trip.outbound, route.destination))} · "
                      f"{link('오는 편', booking_url(trip.inbound, route.origin))}")
-    lines.append(f"   ({len(route.trips)}개 날짜 조합 중 최저)")
+    if len(route.trips) > 1:
+        lines.append(f"   ({len(route.trips)}개 날짜 조합 중 최저)")
     return lines
 
 
@@ -195,10 +196,19 @@ def split_lines(index: int, route: RouteResult, split: SplitItinerary) -> list[s
     ]
 
 
+def _stays_label(rt) -> str:
+    def one(low: int, high: int) -> str:
+        return f"{low}박" if low == high else f"{low}~{high}박"
+    parts = [one(rt.stay_min, rt.stay_max)]
+    parts += [f"{code} {one(*stay)}" for code, stay in sorted(rt.stays_by_dest.items())]
+    return ", ".join(parts)
+
+
 def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optional[int] = None,
                  round_trips: Optional[RoundTripResult] = None,
-                 verdicts: Optional[dict[tuple, Verdict]] = None, searches: Optional[int] = None,
-                 skipped: int = 0, blocked: int = 0) -> str:
+                 verdicts: Optional[dict[tuple, Verdict]] = None, searches: Optional[int] = None) -> str:
+    """The alert. What Google blocked or the budget left out is logged, not sent (the owner's choice):
+    round trips that weren't priced and a split search that didn't run are simply absent."""
     s = result.settings
     verdicts = verdicts or {}
     origins = ", ".join(place(o) for o in s.origins)
@@ -210,8 +220,9 @@ def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optiona
     ]
     if rt_settings and rt_settings.is_scan:
         start, end = rt_settings.window
-        lines.append(f"🔁 왕복 {rt_settings.stay_min}~{rt_settings.stay_max}박 · 출발 "
-                     f"{day_label(start.isoformat())}~{day_label(end.isoformat())} 사이")
+        when = (day_label(start.isoformat()) if start == end
+                else f"{day_label(start.isoformat())}~{day_label(end.isoformat())} 사이")
+        lines.append(f"🔁 왕복 {_stays_label(rt_settings)} · 출발 {when}")
     elif rt_settings:
         lines.append("🔁 왕복 " + ", ".join(f"{day_label(d)}→{day_label(r)}" for d, r in rt_settings.pairs))
     lines += [f"🕘 조회 {sent_at:%Y-%m-%d %H:%M} (서울) · Google Flights 표시 가격", ""]
@@ -220,8 +231,9 @@ def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optiona
     lines.append("🔥 <b>평소보다 싼 항공권</b>")
     if deals:
         for (origin, dest, trip), verdict in deals:
-            lines.append(f"• <b>{place(origin)} {'⇄' if trip == 'RT' else '→'} {place(dest)}</b> "
-                         f"({'왕복' if trip == 'RT' else '편도'}, 자세한 건 아래)")
+            round_trip = trip.startswith("RT")
+            kind = f"왕복 {trip[2:]}박" if round_trip else "편도"
+            lines.append(f"• <b>{place(origin)} {'⇄' if round_trip else '→'} {place(dest)}</b> ({kind}, 자세한 건 아래)")
             lines.append(verdict_line(verdict, verdict.price, s.currency))
     elif verdicts and all(v.status == "collecting" for v in verdicts.values()):
         day = max(v.day_number for v in verdicts.values())
@@ -236,42 +248,33 @@ def scan_message(result: ScanResult, sent_at: datetime, google_requests: Optiona
         lines += route_lines(i, route, verdicts.get((route.origin, route.destination, "OW")))
     lines.append("")
 
-    if round_trips:
+    priced = [r for r in (round_trips.routes if round_trips else []) if r.best]
+    if priced:
         lines.append("🔁 <b>왕복 최저가</b> (왕복 1장과 편도 2장 중 싼 쪽)")
-        rt_routes = sorted(round_trips.routes, key=lambda r: (r.best is None, r.best.best[0] if r.best else 0))
-        for i, route in enumerate(rt_routes, 1):
-            lines += round_trip_lines(i, route, verdicts.get((route.origin, route.destination, "RT")))
+        for i, route in enumerate(sorted(priced, key=lambda r: r.best.best[0]), 1):
+            key = (route.origin, route.destination, f"RT{route.best.nights}")
+            lines += round_trip_lines(i, route, verdicts.get(key))
         lines.append("")
 
-    splits = sorted(((r, sp) for r in result.routes for sp in r.splits), key=lambda pair: -pair[1].saving)
-    rules = s.rules
-    lines.append("🧩 <b>분할발권(자가환승) 후보</b>")
-    lines.append(f"기준: 경유지 대기 최소 {rules.min_hours:g}시간~최대 {rules.max_hours:g}시간, 같은 공항, "
-                 f"한 장짜리보다 {money(s.min_saving, s.currency)} 이상 저렴한 조합만 표시")
-    if splits:
-        lines.append(SELF_TRANSFER_WARNING)
-        for i, (route, split) in enumerate(splits, 1):
-            lines += split_lines(i, route, split)
-    else:
-        lines.append(f"이번 조회에서는 조건을 만족하면서 한 장짜리보다 싼 조합이 없었습니다 "
-                     f"(경유지×목적지 {result.split_pairs_checked}개 확인).")
-    lines.append("")
+    if result.splits_searched:
+        splits = sorted(((r, sp) for r in result.routes for sp in r.splits), key=lambda pair: -pair[1].saving)
+        rules = s.rules
+        lines.append("🧩 <b>분할발권(자가환승) 후보</b>")
+        lines.append(f"기준: 경유지 대기 최소 {rules.min_hours:g}시간~최대 {rules.max_hours:g}시간, 같은 공항, "
+                     f"한 장짜리보다 {money(s.min_saving, s.currency)} 이상 저렴한 조합만 표시")
+        if splits:
+            lines.append(SELF_TRANSFER_WARNING)
+            for i, (route, split) in enumerate(splits, 1):
+                lines += split_lines(i, route, split)
+        else:
+            lines.append(f"이번 조회에서는 조건을 만족하면서 한 장짜리보다 싼 조합이 없었습니다 "
+                         f"(경유지×목적지 {result.split_pairs_checked}개 확인).")
+        lines.append("")
     footer = (f"가격은 조회 시점 기준이며 예약 단계에서 바뀔 수 있습니다. "
               f"검색 {searches if searches is not None else result.searches}건")
     if google_requests is not None:
         footer += f"(Google 요청 {google_requests}회)"
-    skipped = skipped or result.skipped_for_budget
-    if skipped:
-        footer += f", 한도 초과로 {skipped}건 생략"
     lines.append(footer + ".")
-    if blocked:
-        lines.append(f"⚠️ Google이 조회를 계속 막아서(/sgsync) {blocked}건은 보내지 않고 멈췄습니다. "
-                     "빠진 노선은 다음 실행에서 다시 봅니다.")
-    if round_trips and round_trips.truncated:
-        priced = sum(len(r.trips) for r in round_trips.routes)
-        lines.append(f"⚠️ 검색 한도(MAX_GOOGLE_SEARCHES={s.max_searches}) 때문에 왕복 날짜 조합 "
-                     f"{round_trips.candidates}개 중 {round_trips.planned}개만 조회했고, 그중 {priced}개에서 가격을 "
-                     "읽었습니다. 다음 실행은 아직 가격을 못 본 조합부터 봅니다.")
     return "\n".join(lines)
 
 

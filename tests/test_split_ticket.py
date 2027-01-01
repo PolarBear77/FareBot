@@ -104,7 +104,8 @@ def test_message_shows_both_tickets_the_saving_and_the_warning():
     route = RouteResult("ICN", "PAR", DAY, cheapest=through, cheapest_direct=through)
     route.splits = [SplitItinerary("HKG", first, second, 700000, Risk.LOW, timedelta(hours=6))]
     settings = ScanSettings(origins=["ICN"], destinations=["PAR"], hubs=["HKG"], dates=[DAY])
-    text = scan_message(ScanResult(settings, [route], searches=3, split_pairs_checked=1), datetime(2027, 1, 1, 9))
+    text = scan_message(ScanResult(settings, [route], searches=3, split_pairs_checked=1, splits_searched=True),
+                        datetime(2027, 1, 1, 9))
     assert SELF_TRANSFER_WARNING in text
     assert "인천(ICN) → 파리(PAR)" in text and "2월 1일(월)" in text
     assert "1번 표 인천(ICN)→홍콩(HKG): ₩150,000" in text and "2번 표 홍콩(HKG)→파리 샤를드골(CDG): ₩450,000" in text
@@ -232,9 +233,3 @@ async def test_round_trips_run_between_the_single_tickets_and_the_split_legs():
     await scan(provider, settings, before_splits=before_splits)
     assert seen == [[("ICN", "PAR")]] and provider.asked == [("ICN", "PAR"), ("ICN", "HKG")]
 
-
-def test_split_reserve_covers_first_and_onward_legs():
-    from tools.icn_deals import split_reserve
-    settings = ScanSettings(origins=["ICN"], destinations=["A", "B", "C"], hubs=["H1", "H2"], dates=[DAY],
-                            hubs_per_destination=2)
-    assert split_reserve(settings) == 2 + 3 * 2

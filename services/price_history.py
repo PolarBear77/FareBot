@@ -1,8 +1,9 @@
 """Every fare the Incheon alert sees, kept in SQLite, and the "cheaper than usual" judgement built on it.
 
-A route is (origin, destination, trip): trip is "OW" (one-way) or "RT" (round trip, the cheaper of one
-round-trip ticket and two one-ways). Its baseline is the median of that route's observations over the
-last BASELINE_DAYS, across all travel dates. Why this rule is in README ("Cheaper than usual").
+A route is (origin, destination, trip): trip is "OW" (one-way) or "RT<nights>" such as "RT3" (a round trip
+of that many nights, at the cheaper of one round-trip ticket and two one-ways). Its baseline is the median of
+that route's observations over the last BASELINE_DAYS, across all travel dates, so it keeps growing while
+the travel dates move forward every day. Why this rule is in README ("Cheaper than usual").
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ CREATE TABLE IF NOT EXISTS observations (
     run_at TEXT NOT NULL,          -- ISO time of the run, Asia/Seoul
     origin TEXT NOT NULL,
     destination TEXT NOT NULL,
-    trip TEXT NOT NULL,            -- OW or RT
+    trip TEXT NOT NULL,            -- OW, or RT<nights> such as RT3
     depart_date TEXT NOT NULL,
     return_date TEXT,              -- RT only
     price REAL NOT NULL,
@@ -48,8 +49,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 @dataclass(frozen=True)
 class DealRules:
     baseline_days: int = 30        # observations older than this don't count
-    min_days: int = 5              # distinct days with observations before any judgement
-    min_observations: int = 10
+    min_days: int = 7              # distinct days with observations before any judgement
+    min_observations: int = 7
     discount: float = 0.15         # a deal is at least this far under the median...
     quantile: float = 0.20         # ...and at or under this quantile of the observations
     cooldown_days: int = 14        # after an alert, the same route is quiet for this long...
@@ -61,8 +62,8 @@ class DealRules:
             raw = os.getenv(name, "").strip()
             return kind(raw) if raw else default
         return cls(
-            baseline_days=number("BASELINE_DAYS", 30, int), min_days=number("BASELINE_MIN_DAYS", 5, int),
-            min_observations=number("BASELINE_MIN_OBSERVATIONS", 10, int),
+            baseline_days=number("BASELINE_DAYS", 30, int), min_days=number("BASELINE_MIN_DAYS", 7, int),
+            min_observations=number("BASELINE_MIN_OBSERVATIONS", 7, int),
             discount=number("DEAL_DISCOUNT", 0.15), quantile=number("DEAL_QUANTILE", 0.20),
             cooldown_days=number("ALERT_COOLDOWN_DAYS", 14, int), redrop=number("REALERT_DROP", 0.05),
         )
@@ -117,6 +118,9 @@ class PriceHistory:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
+        with self.conn:  # rows from before round trips were keyed by stay length: "RT" -> "RT3"
+            self.conn.execute("UPDATE observations SET trip = 'RT' || CAST(julianday(return_date) - "
+                              "julianday(depart_date) AS INTEGER) WHERE trip = 'RT' AND return_date IS NOT NULL")
         self.rules = rules or DealRules()
 
     def close(self) -> None:
@@ -133,7 +137,7 @@ class PriceHistory:
     def last_checked(self, origin: str, destination: str, depart_date: str, return_date: str) -> Optional[str]:
         """When this exact round trip was last priced, to rotate date combinations across runs."""
         row = self.conn.execute(
-            "SELECT MAX(run_at) FROM observations WHERE origin=? AND destination=? AND trip='RT'"
+            "SELECT MAX(run_at) FROM observations WHERE origin=? AND destination=? AND trip LIKE 'RT%'"
             " AND depart_date=? AND return_date=?", (origin, destination, depart_date, return_date)).fetchone()
         return row[0]
 

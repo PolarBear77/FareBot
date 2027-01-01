@@ -158,7 +158,7 @@ under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two sep
 
 - Every leg is searched with Google's self-transfer itineraries hidden, so each price is one real ticket.
 - The onward leg is only searched for the hubs with the cheapest first legs under the single-ticket price
-  (`SPLIT_HUBS_PER_DESTINATION`, 2 by default), so the one-way part of a run is around 30 Google pages.
+  (`SPLIT_HUBS_PER_DESTINATION`, 2 by default), when the search budget leaves room for it (see Search budget).
 - Pairs are chosen by connection risk first, then price. A pair with less than `MIN_SELF_TRANSFER_HOURS` (3 by
   default, never below 2) on the ground, a change of airport, unknown times, or more than
   `MAX_SELF_TRANSFER_HOURS` is never a candidate.
@@ -166,30 +166,54 @@ under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two sep
   single ticket, and warns that a missed connection on separate tickets isn't the airline's problem.
 - Nothing is sent when most routes couldn't be searched (Google's `/sgsync` check); a blocked search waits out
   the rate-limit pause and retries twice first. After 3 blocks in one run (`MAX_GOOGLE_BLOCKS`) no more
-  searches are sent and the alert says how many were left out. Requests start 4 s apart
-  (`GOOGLE_REQUEST_INTERVAL`). Leave at least 10 minutes between runs; after a run full of blocks, longer.
-  If Google blocked every round trip, nothing is posted either.
+  searches are sent. Requests go one at a time, 6 s apart (`GOOGLE_REQUEST_INTERVAL`, `GOOGLE_CONCURRENCY`).
+  Leave at least 10 minutes between runs; after a run full of blocks, an hour or more.
 - Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
+
+### Search budget
+
+Google Flights answers a burst of requests from one address with its `/sgsync` check, and a run that hits it
+loses everything after. So one run sends at most `MAX_SEARCHES_PER_RUN` searches (16 by default), one at a
+time, 6 s apart, and is sized to finish inside that.
+
+How 16 was picked (measured 2027-01-01, one home IP):
+
+| Session | Requests before `/sgsync` |
+| --- | --- |
+| 03:00 run, IP rested | 27 sent, blocked only on the first request |
+| 14:07 run, after a pause | about 20 |
+| 15:36 probe, sequential 6 s apart, IP busy from a day of testing | 7, then blocked again right after the pause |
+
+27 is the best case and 7 the worst (after about 230 requests of testing that day; a daily run won't do that).
+16 leaves about 40% margin on the rested figure. If a daily run logs `blocks=` above 0, lower it.
+
+A run spends the budget in order: one-way fares for every destination, then round trips, then the split-ticket
+legs. When it runs out, the rest is skipped quietly: the alert shows what was found and leaves the rest out
+(no "blocked" or "budget" notes are sent). Each run ends with one log line,
+`RUN SUMMARY searches_sent=… blocks=… completed=yes|no`, which is where to look.
+
+With the defaults (8 destinations, 16 searches): 8 one-way fares, 4 round trips (2 searches each) and no split
+search. The split search only runs with a bigger budget or fewer destinations.
 
 ### Round trips
 
-With `STAY_NIGHTS=3-7` the alert also looks at round trips: every departure day in the window
-(`DEPART_WINDOW`, or `DEPART_WINDOW_DAYS=21-60` from today) times every stay length. Explicit pairs work
-too (`DEPART_DATES` with `RETURN_DATES`). For each pair it prices one round-trip ticket **and** two one-way
-tickets, shows the cheaper and says which (왕복 1장 / 편도 2장).
+`STAY_NIGHTS=3` with `STAY_NIGHTS_BY_DEST=PAR:6,ROM:6`: a 3-night trip to each Asian destination and 6 nights to
+Europe, leaving on the one-way search day (30 days out). For each it prices one round-trip ticket **and** two
+one-way tickets, shows the cheaper and says which (왕복 1장 / 편도 2장). Leaving on the one-way day means the
+outbound one-way is already searched, so a round trip costs 2 searches instead of 3.
 
-That's far more pairs than one run may search (3-7 nights over 40 days is 200 pairs per destination, up to
-3 searches each). A run searches in this order: the single one-way tickets, then round trips, then the
-split-ticket legs, because Google tends to stop a run after a few dozen requests and whatever runs last is
-what gets cut. The round trips get `MAX_GOOGLE_SEARCHES` minus the single tickets minus what the split legs
-need at most (about 28 of 60 with the defaults), and the pairs are ranked: never priced first, then longest since priced (from the price history, so each day's run
-covers new dates), then Thu/Fri/Sat departures coming back Sun/Mon, then the earliest. Destinations take
-turns. When the budget cuts the list, the alert says how many pairs it saw out of how many.
+Why so narrow: the earlier 3–7 nights over 40 departure days was 1,600 date pairs, and no run came close to
+finishing it. A route's baseline needs the *same kind* of trip observed day after day, so one stay length per
+destination (3 nights is the usual short Asian trip; a 3-night Europe trip isn't a real trip) and one
+departure day that moves forward daily give each route one comparable observation per day.
+
+When the budget covers only some destinations, they take turns, starting from a different one each day.
+Wider windows still work (`DEPART_WINDOW`, `DEPART_WINDOW_DAYS`, `STAY_NIGHTS=3-5`, or explicit
+`DEPART_DATES` + `RETURN_DATES`); they're ranked never-priced first, then Thu/Fri/Sat out and Sun/Mon back.
 
 ### Destinations
 
-`/icn add DAD`, `/icn remove ROM` and `/icn` (list) in the bot, for its admin, or the same from the command
-line while the bot isn't running:
+Destinations are managed from the command line:
 
 ```bash
 .venv/bin/python -m tools.icn_deals dest add FUK CJU
@@ -202,11 +226,16 @@ The list is kept in `data/icn_destinations.json` (not committed). Until the firs
 [airportsdata](https://github.com/mborsetti/airportsdata) (MIT), and city codes (TYO, OSA, PAR, ROM, SEL,
 LON…) against the metropolitan codes Google Flights accepts. Anything else is refused on the spot.
 
+**The always-on bot is not run.** The code for an admin `/icn add|remove|list` command exists in
+`bot/handlers/icn.py`, but this deployment never starts `main.py`. It shares its bot token with the Lucidum
+alerts, and two programs polling one token take each other's updates. The daily alert
+(`python -m tools.icn_deals`) only sends messages and never polls.
+
 ### Cheaper than usual
 
 Every run stores what it saw in `data/price_history.db` (SQLite, not committed): route, travel dates,
 price, one ticket or two, airline and the time of the run. A route is origin, destination and trip type
-(one-way, or round trip at the cheaper of one ticket and two one-ways).
+(one-way, or a round trip of a given number of nights at the cheaper of one ticket and two one-ways).
 
 **The rule.** A fare is a deal when it is at least 15% under the median of the route's observations from the
 last 30 days **and** at or under their 20th percentile. The alert shows the numbers: "평소 45만원대 → 지금
@@ -220,9 +249,14 @@ Why this rule:
   both means the fare is rare *and* meaningfully cheaper.
 - **All travel dates together.** The owner asked whether a route is cheap compared with usual, not one date;
   and one run sees only a few dates per route, so per-date history would take months to fill.
-- **Nothing before 5 days and 10 observations.** Until then the alert says "기준선 수집 중(n일째)" and judges
-  nothing. One-way fares are one observation per route per run, so with a daily run they are judged after
-  about 10 days; round trips after 5 days when a run prices 2 or more pairs per destination.
+- **Nothing before 7 days and 7 observations.** Until then the alert says "기준선 수집 중(n일째)" and judges
+  nothing. A week is one full cycle of departure weekdays, since the travel date moves a day each run. With
+  a daily run from 2027-01-01 and the defaults, one-way fares are judged from 2027-01-08. Round trips need
+  7 days on which *that route* was priced; taking turns (4 of 8 a day), that's 2027-01-12 for Tokyo, Osaka
+  and Bangkok through 2027-01-17 for Paris and Rome. With 5 destinations every round trip fits daily, and
+  they'd be judged from about 2027-01-08 too.
+- **Round trips are judged per stay length** (`RT3`, `RT6` in the history): a 6-night Paris trip is never
+  compared with a 3-night one.
 - **This run never moves its own baseline**, so a cheap fare can't lower the bar it is measured against.
 - **No repeats.** After a route is announced it stays quiet for 14 days unless the price falls another 5%
   under the announced one. The route line still shows the numbers, marked as already announced.
@@ -238,7 +272,7 @@ happened to search, and Google's prices at the time of each run.
 
 Settings live in `.env` (see the Incheon section of `.env.example`). The code is in `services/icn_scan.py`,
 `services/split_ticket.py`, `bot/formatting_ko.py` and `tools/icn_deals.py`. The interactive bot is unchanged
-and still answers in English, apart from `/icn`.
+and still answers in English (it isn't run here; see Destinations).
 
 ### Credits
 
