@@ -151,25 +151,91 @@ This fork adds a one-shot alert for fares from Incheon, in Korean and in KRW, po
 .venv/bin/python -m tools.icn_deals --dry-run  # search and print the message, post nothing
 ```
 
-For each destination it shows the cheapest single ticket (and the cheapest nonstop when that's dearer), with a
-Google Flights link. It then looks for **split tickets**: two separately booked one-way tickets through a hub
+For each destination it shows the cheapest single ticket (and the cheapest nonstop when that's dearer), with the
+flight number and a Google Flights link. ("Trinity Airways" is T'way Air's new name: Google reports its flights
+under carrier code TW, e.g. TW101.) It then looks for **split tickets**: two separately booked one-way tickets through a hub
 (HKG, TPE, BKK, SIN, HND, NRT, PVG, MNL by default) that together cost less than the single ticket.
 
 - Every leg is searched with Google's self-transfer itineraries hidden, so each price is one real ticket.
 - The onward leg is only searched for the hubs with the cheapest first legs under the single-ticket price
-  (`SPLIT_HUBS_PER_DESTINATION`, 2 by default), so a run stays around 30 Google pages.
+  (`SPLIT_HUBS_PER_DESTINATION`, 2 by default), so the one-way part of a run is around 30 Google pages.
 - Pairs are chosen by connection risk first, then price. A pair with less than `MIN_SELF_TRANSFER_HOURS` (3 by
   default, never below 2) on the ground, a change of airport, unknown times, or more than
   `MAX_SELF_TRANSFER_HOURS` is never a candidate.
 - The alert labels every split as 자가환승, lists both tickets with their own links, the saving against the
   single ticket, and warns that a missed connection on separate tickets isn't the airline's problem.
 - Nothing is sent when most routes couldn't be searched (Google's `/sgsync` check); a blocked search waits out
-  the rate-limit pause and retries twice first.
+  the rate-limit pause and retries twice first. After 3 blocks in one run (`MAX_GOOGLE_BLOCKS`) no more
+  searches are sent and the alert says how many were left out. Requests start 1.5 s apart
+  (`GOOGLE_REQUEST_INTERVAL`). Leave at least 10 minutes between runs; after a run full of blocks, longer.
 - Only same-day onward flights are tried, so a split whose second ticket leaves after midnight isn't found.
+
+### Round trips
+
+With `STAY_NIGHTS=3-7` the alert also looks at round trips: every departure day in the window
+(`DEPART_WINDOW`, or `DEPART_WINDOW_DAYS=21-60` from today) times every stay length. Explicit pairs work
+too (`DEPART_DATES` with `RETURN_DATES`). For each pair it prices one round-trip ticket **and** two one-way
+tickets, shows the cheaper and says which (왕복 1장 / 편도 2장).
+
+That's far more pairs than one run may search (3-7 nights over 40 days is 200 pairs per destination, up to
+3 searches each), so the round trips get whatever `MAX_GOOGLE_SEARCHES` the one-way scan left over, and the
+pairs are ranked: never priced first, then longest since priced (from the price history, so each day's run
+covers new dates), then Thu/Fri/Sat departures coming back Sun/Mon, then the earliest. Destinations take
+turns. When the budget cuts the list, the alert says how many pairs it saw out of how many.
+
+### Destinations
+
+`/icn add DAD`, `/icn remove ROM` and `/icn` (list) in the bot, for its admin, or the same from the command
+line while the bot isn't running:
+
+```bash
+.venv/bin/python -m tools.icn_deals dest add FUK CJU
+.venv/bin/python -m tools.icn_deals dest remove ROM
+.venv/bin/python -m tools.icn_deals dest list
+```
+
+The list is kept in `data/icn_destinations.json` (not committed). Until the first change it is
+`DESTINATIONS` from `.env`. A code is checked when it's added: airports against the offline IATA list in
+[airportsdata](https://github.com/mborsetti/airportsdata) (MIT), and city codes (TYO, OSA, PAR, ROM, SEL,
+LON…) against the metropolitan codes Google Flights accepts. Anything else is refused on the spot.
+
+### Cheaper than usual
+
+Every run stores what it saw in `data/price_history.db` (SQLite, not committed): route, travel dates,
+price, one ticket or two, airline and the time of the run. A route is origin, destination and trip type
+(one-way, or round trip at the cheaper of one ticket and two one-ways).
+
+**The rule.** A fare is a deal when it is at least 15% under the median of the route's observations from the
+last 30 days **and** at or under their 20th percentile. The alert shows the numbers: "평소 45만원대 → 지금
+₩361,000 (20% 아래) · 최근 30일 관측 34건의 중앙값 ₩452,300".
+
+Why this rule:
+- **Median, not mean.** A handful of holiday or last-minute fares would drag a mean up and make ordinary fares
+  look like deals; the median ignores them.
+- **Both conditions.** The percentage alone misfires on a route whose prices swing widely (20% under is normal
+  there), and the percentile alone misfires on a flat route (its cheapest fifth can be 2% under). Requiring
+  both means the fare is rare *and* meaningfully cheaper.
+- **All travel dates together.** The owner asked whether a route is cheap compared with usual, not one date;
+  and one run sees only a few dates per route, so per-date history would take months to fill.
+- **Nothing before 5 days and 10 observations.** Until then the alert says "기준선 수집 중(n일째)" and judges
+  nothing. One-way fares are one observation per route per run, so with a daily run they are judged after
+  about 10 days; round trips after 5 days when a run prices 2 or more pairs per destination.
+- **This run never moves its own baseline**, so a cheap fare can't lower the bar it is measured against.
+- **No repeats.** After a route is announced it stays quiet for 14 days unless the price falls another 5%
+  under the announced one. The route line still shows the numbers, marked as already announced.
+- `SEND_MODE=deals` sends only when there's a new deal, for when the runs are scheduled.
+
+These numbers are a starting point, not fitted to data: there was one day of observations when this was
+written. Revisit `DEAL_DISCOUNT` and `DEAL_QUANTILE` after a few weeks of history.
+
+**Limits.** There is no seasonality. Fares for Lunar New Year, Chuseok or summer holidays are compared with
+the same 30-day pool as ordinary weeks, so a normal holiday fare can look expensive and a busy-season
+window can look like a deal once the cheap weeks age out. The baseline also reflects only the dates this tool
+happened to search, and Google's prices at the time of each run.
 
 Settings live in `.env` (see the Incheon section of `.env.example`). The code is in `services/icn_scan.py`,
 `services/split_ticket.py`, `bot/formatting_ko.py` and `tools/icn_deals.py`. The interactive bot is unchanged
-and still answers in English.
+and still answers in English, apart from `/icn`.
 
 ### Credits
 

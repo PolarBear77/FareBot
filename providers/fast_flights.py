@@ -262,6 +262,12 @@ def parse_google_flights_payload_generic(
             orig = orig_val if isinstance(orig_val, str) and len(orig_val) == 3 else default_origin
             dest = dest_val if isinstance(dest_val, str) and len(dest_val) == 3 else default_destination
 
+            # Each leg's [carrier code, number, ...], e.g. ['TW', '101', None, 'Trinity Airways'] -> TW101.
+            numbers = [f"{leg[22][0]}{leg[22][1]}" for leg in valid_legs
+                       if len(leg) > 22 and isinstance(leg[22], list) and len(leg[22]) > 1
+                       and isinstance(leg[22][0], str) and isinstance(leg[22][1], str)]
+            flight_number_val = "+".join(numbers) if len(numbers) == len(valid_legs) and numbers else None
+
             booking_url_val = build_google_flights_url(orig, dest, departure_date, currency=currency,
                                                        direct_only=direct_only)
 
@@ -275,6 +281,7 @@ def parse_google_flights_payload_generic(
                         price=price_val,
                         currency=currency,
                         airline=airline_name,
+                        flight_number=flight_number_val,
                         is_direct=is_direct_flight,
                         departure_time=dep_time,
                         arrival_time=arr_time,

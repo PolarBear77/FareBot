@@ -14,13 +14,13 @@ from datetime import timedelta
 from typing import Optional
 
 from providers.base import FlightOffer, FlightSearchError
+from services import destinations
 from services.split_ticket import SplitItinerary, TransferRules, best_pair, combine, hubs_worth_searching, same_city
 from utils.date_parser import today_local
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ORIGINS = "ICN"                                # GMP, PUS can be added
-DEFAULT_DESTINATIONS = "TYO,OSA,BKK,DAD,TPE,SIN,PAR,ROM"
 DEFAULT_HUBS = "HKG,TPE,BKK,SIN,HND,NRT,PVG,MNL"
 # Hard floor for MIN_SELF_TRANSFER_HOURS: below this a missed connection is too likely to allow at all.
 ABSOLUTE_MIN_TRANSFER_HOURS = 2.0
@@ -54,6 +54,8 @@ class ScanSettings:
     max_searches: int = 60           # Google requests one run may send, at most
     concurrency: int = 2
     retries: int = 2                 # a search blocked by Google's rate limit waits out the pause and retries
+    max_blocks: int = 3              # after this many rate-limit pauses in one run, send no more searches
+    interval: float = 0.0            # seconds between two Google requests; from_env makes it 1.5
 
     @classmethod
     def from_env(cls) -> "ScanSettings":
@@ -73,7 +75,7 @@ class ScanSettings:
                               max_hours=_float("MAX_SELF_TRANSFER_HOURS", 20.0))
         return cls(
             origins=_codes("ORIGINS", DEFAULT_ORIGINS),
-            destinations=_codes("DESTINATIONS", DEFAULT_DESTINATIONS),
+            destinations=destinations.load(),
             hubs=_codes("SPLIT_HUBS", DEFAULT_HUBS),
             dates=dates,
             currency=os.getenv("CURRENCY", "KRW").strip().upper() or "KRW",
@@ -81,6 +83,8 @@ class ScanSettings:
             hubs_per_destination=_int("SPLIT_HUBS_PER_DESTINATION", 2),
             min_saving=_float("SPLIT_MIN_SAVING", 10000.0),
             max_searches=_int("MAX_GOOGLE_SEARCHES", 60),
+            max_blocks=_int("MAX_GOOGLE_BLOCKS", 3),
+            interval=_float("GOOGLE_REQUEST_INTERVAL", 1.5),
         )
 
 
@@ -105,59 +109,90 @@ class ScanResult:
     skipped_for_budget: int = 0
 
 
-class BudgetExceeded(Exception):
-    pass
+class Searcher:
+    """Every Google search of one run: budgeted, remembered and retried after a rate-limit pause.
 
-
-class _Budget:
-    def __init__(self, limit: int) -> None:
-        self.limit, self.used = limit, 0
-
-    def take(self, n: int = 1) -> None:
-        if self.used + n > self.limit:
-            raise BudgetExceeded
-        self.used += n
-
-
-async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep) -> ScanResult:
-    """Search every origin x destination x date once, then the split legs worth trying.
-
-    Searches are budgeted by settings.max_searches, one Google page each: city codes (TYO, PAR) are sent
-    as one query, which Google answers for every airport in the city. Past the budget, the rest is
-    skipped and counted in skipped_for_budget rather than sent.
+    The budget counts distinct searches (one Google page each: city codes such as TYO are one query), so
+    a search the one-way and round-trip scans share is paid once. Past the budget a search returns None
+    and is counted in skipped; nothing is sent.
     """
-    budget = _Budget(settings.max_searches)
-    result = ScanResult(settings=settings, routes=[])
-    gate = asyncio.Semaphore(settings.concurrency)
 
-    async def search(origin: str, destination: str, day: str, expand_city: bool) -> Optional[list[FlightOffer]]:
-        try:
-            budget.take()
-        except BudgetExceeded:
-            result.skipped_for_budget += 1
-            return None
-        for attempt in range(settings.retries + 1):
-            async with gate:
+    def __init__(self, provider, settings: "ScanSettings", sleep=asyncio.sleep) -> None:
+        self.provider, self.settings, self._sleep = provider, settings, sleep
+        self.limit, self.used, self.skipped = settings.max_searches, 0, 0
+        self.blocked_skips = 0   # searches not sent because Google kept blocking
+        self._gate = asyncio.Semaphore(settings.concurrency)
+        self._memo: dict[tuple, asyncio.Task] = {}
+        self._next_start = 0.0
+
+    @property
+    def stopped(self) -> bool:
+        """Google blocked this run max_blocks times: asking again only makes the block last longer."""
+        stats = self.provider.stats() if hasattr(self.provider, "stats") else None
+        return bool(stats and stats.rate_limit_pauses >= self.settings.max_blocks)
+
+    async def _pace(self) -> None:
+        loop = asyncio.get_running_loop()
+        wait = self._next_start - loop.time()
+        self._next_start = max(loop.time(), self._next_start) + self.settings.interval
+        if wait > 0:
+            await self._sleep(wait)
+
+    def left(self) -> int:
+        return self.limit - self.used
+
+    def would_cost(self, *keys: tuple) -> int:
+        """Searches the given (origin, destination, day, return_date) keys would add to the budget."""
+        return len({key for key in keys if key not in self._memo})
+
+    async def search(self, origin: str, destination: str, day: str,
+                     return_date: Optional[str] = None) -> Optional[list[FlightOffer]]:
+        key = (origin, destination, day, return_date)
+        if key not in self._memo:
+            if self.used >= self.limit:
+                self.skipped += 1
+                return None
+            self.used += 1
+            self._memo[key] = asyncio.ensure_future(self._fetch(origin, destination, day, return_date))
+        return await self._memo[key]
+
+    async def _fetch(self, origin, destination, day, return_date) -> Optional[list[FlightOffer]]:
+        extra = {"return_date": return_date} if return_date else {}
+        for attempt in range(self.settings.retries + 1):
+            async with self._gate:
+                if self.stopped:
+                    self.blocked_skips += 1
+                    return None
+                await self._pace()
                 try:
-                    return await provider.search_flights(origin, destination, day, currency=settings.currency,
-                                                         single_ticket_only=True, expand_city=expand_city)
+                    return await self.provider.search_flights(origin, destination, day, currency=self.settings.currency,
+                                                              single_ticket_only=True, expand_city=False, **extra)
                 except FlightSearchError as e:
-                    logger.warning(f"[ICN] {origin} -> {destination} on {day}: {e}")
+                    logger.warning(f"[ICN] {origin} -> {destination} on {day}"
+                                   + (f" back {return_date}" if return_date else "") + f": {e}")
             # The provider fails fast while Google's rate-limit pause has over a minute left. A one-off
             # scan can afford to wait the pause out, outside the gate, then ask once more.
-            pause = provider.stats().paused_for if hasattr(provider, "stats") else 0.0
-            if attempt == settings.retries or pause <= 0:
+            pause = self.provider.stats().paused_for if hasattr(self.provider, "stats") else 0.0
+            if attempt == self.settings.retries or pause <= 0 or self.stopped:
                 return None
-            await sleep(pause + 1)
+            await self._sleep(pause + 1)
         return None
 
+
+async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep,
+               searcher: Optional[Searcher] = None) -> ScanResult:
+    """Search every origin x destination x date once, then the split legs worth trying."""
+    searcher = searcher or Searcher(provider, settings, sleep)
+    result = ScanResult(settings=settings, routes=[])
+
+    search = searcher.search
     for day in settings.dates:
         for origin in settings.origins:
             dests = [d for d in settings.destinations if not same_city(d, origin)]
             hubs = [h for h in settings.hubs if not same_city(h, origin)]
             through, first_legs = await asyncio.gather(
-                asyncio.gather(*(search(origin, d, day, False) for d in dests)),
-                asyncio.gather(*(search(origin, h, day, False) for h in hubs)),
+                asyncio.gather(*(search(origin, d, day) for d in dests)),
+                asyncio.gather(*(search(origin, h, day) for h in hubs)),
             )
             first_by_hub = {h: [o for o in offers if o.departure_time] for h, offers in zip(hubs, first_legs, strict=True) if offers}
 
@@ -181,7 +216,7 @@ async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep) -> ScanRes
                 for hub in hubs_worth_searching(first_by_hub, target, dest, settings.hubs_per_destination):
                     plans.append((route, hub))
 
-            onward = await asyncio.gather(*(search(hub, route.destination, day, False) for route, hub in plans))
+            onward = await asyncio.gather(*(search(hub, route.destination, day) for route, hub in plans))
             result.split_pairs_checked += sum(1 for offers in onward if offers is not None)
             for (route, hub), seconds in zip(plans, onward, strict=True):
                 if not seconds:
@@ -198,5 +233,6 @@ async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep) -> ScanRes
                 route.splits.sort(key=lambda s: s.total)
             result.routes.extend(routes)
 
-    result.searches = budget.used
+    result.searches = searcher.used
+    result.skipped_for_budget = searcher.skipped
     return result

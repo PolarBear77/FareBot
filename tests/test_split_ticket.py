@@ -188,3 +188,33 @@ async def test_scan_waits_out_a_rate_limit_pause_and_retries():
     settings = ScanSettings(origins=["ICN"], destinations=["BKK"], hubs=[], dates=[DAY])
     result = await scan(provider, settings, sleep=sleep)
     assert slept == [121.0] and result.routes[0].cheapest.price == 200000
+
+
+class AlwaysBlockedProvider(LegProvider):
+    def __init__(self):
+        super().__init__({})
+        self.pauses = 0
+
+    def stats(self):
+        from providers.base import ProviderStats
+        return ProviderStats(paused_for=60.0, rate_limit_pauses=self.pauses)
+
+    async def search_flights(self, *args, **kwargs):
+        from providers.base import FlightSearchError
+        self.pauses += 1
+        self.asked.append(args[:2])
+        raise FlightSearchError("rate limited")
+
+
+async def test_scan_stops_sending_after_repeated_blocks():
+    from services.icn_scan import Searcher, scan
+
+    async def sleep(seconds):
+        pass
+
+    provider = AlwaysBlockedProvider()
+    settings = ScanSettings(origins=["ICN"], destinations=["PAR", "ROM", "BKK", "DAD"], hubs=["HKG"], dates=[DAY],
+                            concurrency=1)
+    searcher = Searcher(provider, settings, sleep)
+    await scan(provider, settings, searcher=searcher)
+    assert len(provider.asked) == 3 and searcher.blocked_skips == 4   # the other 4 were never sent
