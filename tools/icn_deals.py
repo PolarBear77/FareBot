@@ -53,6 +53,12 @@ def send_telegram(chunks: list[str]) -> list[int]:
     return ids
 
 
+def split_reserve(settings: ScanSettings) -> int:
+    """Searches the split legs need at most: each hub's first leg, then the onward legs worth trying."""
+    per_leg = len(settings.hubs) + len(settings.destinations) * settings.hubs_per_destination
+    return per_leg * len(settings.dates) * len(settings.origins)
+
+
 def observations(result, round_trips) -> list[Observation]:
     """What this run saw: the shown one-way fare per route and day, and every priced round trip."""
     out = []
@@ -98,12 +104,21 @@ async def run(dry_run: bool) -> int:
                 f"via hubs {settings.hubs}, round trips {'on' if rt_settings else 'off'}, "
                 f"at most {settings.max_searches} searches")
     searcher = Searcher(provider, settings)
-    try:
-        result = await scan(provider, settings, searcher=searcher)
-        round_trips = None
+    round_trips = None
+
+    async def price_round_trips() -> None:
+        # Ahead of the split legs: see services/icn_scan.scan. The round trips get the budget the
+        # split legs will need held back, so the splits still run when Google lets the run finish.
+        nonlocal round_trips
         if rt_settings:
+            reserve = min(searcher.left(), split_reserve(settings))
+            searcher.limit -= reserve
             round_trips = await scan_round_trips(searcher, rt_settings, settings.origins, settings.destinations,
                                                  history.last_checked)
+            searcher.limit += reserve
+
+    try:
+        result = await scan(provider, settings, searcher=searcher, before_splits=price_round_trips)
     finally:
         await provider.close()
     google_requests = provider.stats().google_requests
@@ -122,6 +137,9 @@ async def run(dry_run: bool) -> int:
     if failed * 2 > len(result.routes):
         # Most of the alert would be "조회 실패": Google is blocking, so try again later instead of posting it.
         logger.error(f"{failed} of {len(result.routes)} routes couldn't be searched; not sending")
+        return 2
+    if round_trips and round_trips.planned and not any(r.trips for r in round_trips.routes) and searcher.blocked_skips:
+        logger.error("Google blocked every round trip; not sending an alert without them")
         return 2
     new_deals = {key: v for key, v in verdicts.items() if v.is_new_deal}
     if dry_run:

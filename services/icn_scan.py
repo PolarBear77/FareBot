@@ -11,7 +11,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from providers.base import FlightOffer, FlightSearchError
 from services import destinations
@@ -179,59 +179,71 @@ class Searcher:
         return None
 
 
-async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep,
-               searcher: Optional[Searcher] = None) -> ScanResult:
-    """Search every origin x destination x date once, then the split legs worth trying."""
+async def scan(provider, settings: ScanSettings, sleep=asyncio.sleep, searcher: Optional[Searcher] = None,
+               before_splits: Optional[Callable[[], Awaitable[None]]] = None) -> ScanResult:
+    """Search every origin x destination x date once, then the split legs worth trying.
+
+    before_splits runs between the two (the round-trip scan): Google tends to stop a run after a few dozen
+    requests, so what runs last gets starved first, and the split legs are the most speculative searches.
+    """
     searcher = searcher or Searcher(provider, settings, sleep)
     result = ScanResult(settings=settings, routes=[])
-
     search = searcher.search
-    for day in settings.dates:
-        for origin in settings.origins:
-            dests = [d for d in settings.destinations if not same_city(d, origin)]
-            hubs = [h for h in settings.hubs if not same_city(h, origin)]
-            through, first_legs = await asyncio.gather(
-                asyncio.gather(*(search(origin, d, day) for d in dests)),
-                asyncio.gather(*(search(origin, h, day) for h in hubs)),
-            )
-            first_by_hub = {h: [o for o in offers if o.departure_time] for h, offers in zip(hubs, first_legs, strict=True) if offers}
 
-            routes = []
-            plans = []  # (route, hub) pairs whose onward leg is worth a search
-            for dest, offers in zip(dests, through, strict=True):
-                route = RouteResult(origin, dest, day)
-                routes.append(route)
-                if offers is None:
-                    route.error = "조회 실패"
-                    continue
-                if not offers:
-                    continue
-                # Google's summary cards have no airline or times; show a real flight, but keep the lowest
-                # price seen as the one a split must beat.
-                detailed = [o for o in offers if o.departure_time and o.airline != "Various Airlines"]
-                route.cheapest = detailed[0] if detailed else offers[0]
-                route.lowest_price = offers[0].price
-                route.cheapest_direct = next((o for o in detailed if o.is_direct), None)
-                target = route.lowest_price - settings.min_saving
-                for hub in hubs_worth_searching(first_by_hub, target, dest, settings.hubs_per_destination):
-                    plans.append((route, hub))
+    legs = [(day, origin) for day in settings.dates for origin in settings.origins]
+    batches = []
+    for day, origin in legs:
+        dests = [d for d in settings.destinations if not same_city(d, origin)]
+        through = await asyncio.gather(*(search(origin, d, day) for d in dests))
+        routes = []
+        for dest, offers in zip(dests, through, strict=True):
+            route = RouteResult(origin, dest, day)
+            routes.append(route)
+            if offers is None:
+                route.error = "조회 실패"
+                continue
+            if not offers:
+                continue
+            # Google's summary cards have no airline or times; show a real flight, but keep the lowest
+            # price seen as the one a split must beat.
+            detailed = [o for o in offers if o.departure_time and o.airline != "Various Airlines"]
+            route.cheapest = detailed[0] if detailed else offers[0]
+            route.lowest_price = offers[0].price
+            route.cheapest_direct = next((o for o in detailed if o.is_direct), None)
+        result.routes.extend(routes)
+        batches.append((day, origin, routes))
 
-            onward = await asyncio.gather(*(search(hub, route.destination, day) for route, hub in plans))
-            result.split_pairs_checked += sum(1 for offers in onward if offers is not None)
-            for (route, hub), seconds in zip(plans, onward, strict=True):
-                if not seconds:
-                    continue
-                firsts = first_by_hub.get(hub, [])
-                itinerary = combine(hub, firsts, seconds, route.lowest_price, settings.rules)
-                if itinerary and itinerary.saving >= settings.min_saving:
-                    route.splits.append(itinerary)
-                pair = best_pair([o for o in firsts if o.destination == hub], seconds, settings.rules)
-                logger.info(f"[SPLIT] {route.origin}-{hub}-{route.destination} {day}: single ticket "
-                            f"{route.lowest_price:,.0f}, " + (f"best allowed split {pair[0].price + pair[1].price:,.0f}"
-                                                              if pair else "no pair meets the transfer rules"))
-            for route in routes:
-                route.splits.sort(key=lambda s: s.total)
-            result.routes.extend(routes)
+    if before_splits:
+        await before_splits()
+
+    for day, origin, routes in batches:
+        hubs = [h for h in settings.hubs if not same_city(h, origin)]
+        first_legs = await asyncio.gather(*(search(origin, h, day) for h in hubs))
+        first_by_hub = {h: [o for o in offers if o.departure_time]
+                        for h, offers in zip(hubs, first_legs, strict=True) if offers}
+        plans = []  # (route, hub) pairs whose onward leg is worth a search
+        for route in routes:
+            if route.lowest_price is None:
+                continue
+            target = route.lowest_price - settings.min_saving
+            for hub in hubs_worth_searching(first_by_hub, target, route.destination, settings.hubs_per_destination):
+                plans.append((route, hub))
+
+        onward = await asyncio.gather(*(search(hub, route.destination, day) for route, hub in plans))
+        result.split_pairs_checked += sum(1 for offers in onward if offers is not None)
+        for (route, hub), seconds in zip(plans, onward, strict=True):
+            if not seconds:
+                continue
+            firsts = first_by_hub.get(hub, [])
+            itinerary = combine(hub, firsts, seconds, route.lowest_price, settings.rules)
+            if itinerary and itinerary.saving >= settings.min_saving:
+                route.splits.append(itinerary)
+            pair = best_pair([o for o in firsts if o.destination == hub], seconds, settings.rules)
+            logger.info(f"[SPLIT] {route.origin}-{hub}-{route.destination} {day}: single ticket "
+                        f"{route.lowest_price:,.0f}, " + (f"best allowed split {pair[0].price + pair[1].price:,.0f}"
+                                                          if pair else "no pair meets the transfer rules"))
+        for route in routes:
+            route.splits.sort(key=lambda sp: sp.total)
 
     result.searches = searcher.used
     result.skipped_for_budget = searcher.skipped

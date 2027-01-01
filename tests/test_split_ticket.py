@@ -218,3 +218,23 @@ async def test_scan_stops_sending_after_repeated_blocks():
     searcher = Searcher(provider, settings, sleep)
     await scan(provider, settings, searcher=searcher)
     assert len(provider.asked) == 3 and searcher.blocked_skips == 4   # the other 4 were never sent
+
+
+async def test_round_trips_run_between_the_single_tickets_and_the_split_legs():
+    from services.icn_scan import scan
+    provider = LegProvider({})
+    seen = []
+
+    async def before_splits():
+        seen.append(list(provider.asked))
+
+    settings = ScanSettings(origins=["ICN"], destinations=["PAR"], hubs=["HKG"], dates=[DAY])
+    await scan(provider, settings, before_splits=before_splits)
+    assert seen == [[("ICN", "PAR")]] and provider.asked == [("ICN", "PAR"), ("ICN", "HKG")]
+
+
+def test_split_reserve_covers_first_and_onward_legs():
+    from tools.icn_deals import split_reserve
+    settings = ScanSettings(origins=["ICN"], destinations=["A", "B", "C"], hubs=["H1", "H2"], dates=[DAY],
+                            hubs_per_destination=2)
+    assert split_reserve(settings) == 2 + 3 * 2
