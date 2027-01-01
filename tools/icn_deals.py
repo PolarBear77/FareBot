@@ -29,6 +29,7 @@ from utils.date_parser import now_local
 
 logger = logging.getLogger("icn_deals")
 LAST_ALERT = config.BASE_DIR / "data" / "last_icn_alert.html"  # data/ is gitignored
+RUN_LOG = config.BASE_DIR / "data" / "icn_runs.log"
 
 
 def silent() -> bool:
@@ -128,11 +129,15 @@ async def run(dry_run: bool) -> int:
     rt_total = len(round_trips.routes) if round_trips else 0
     completed = stats.rate_limit_pauses == 0 and searcher.blocked_skips == 0 and failed_searches == 0
     # The run's own record; none of this goes to Telegram.
-    logger.info(f"RUN SUMMARY searches_sent={sent} budget={settings.max_searches} google_requests={google_requests} "
-                f"blocks={stats.rate_limit_pauses} not_sent_after_blocks={searcher.blocked_skips} "
-                f"over_budget={searcher.skipped} oneway={len(result.routes) - failed_searches}/{len(result.routes)} "
-                f"roundtrips={rt_priced}/{rt_total} splits={'searched' if result.splits_searched else 'skipped'} "
-                f"completed={'yes' if completed else 'no'}")
+    summary = (f"RUN SUMMARY searches_sent={sent} budget={settings.max_searches} google_requests={google_requests} "
+               f"blocks={stats.rate_limit_pauses} not_sent_after_blocks={searcher.blocked_skips} "
+               f"over_budget={searcher.skipped} oneway={len(result.routes) - failed_searches}/{len(result.routes)} "
+               f"roundtrips={rt_priced}/{rt_total} splits={'searched' if result.splits_searched else 'skipped'} "
+               f"completed={'yes' if completed else 'no'}{' dry_run' if dry_run else ''}")
+    logger.info(summary)
+    RUN_LOG.parent.mkdir(exist_ok=True)
+    with RUN_LOG.open("a", encoding="utf-8") as f:  # one line per run, kept so capacity can be read back later
+        f.write(f"{now.isoformat(timespec='seconds')} {summary}\n")
 
     verdicts = judge(history, result, round_trips, now)
     history.record(now, observations(result, round_trips))

@@ -190,7 +190,8 @@ How 16 was picked (measured 2027-01-01, one home IP):
 A run spends the budget in order: one-way fares for every destination, then round trips, then the split-ticket
 legs. When it runs out, the rest is skipped quietly: the alert shows what was found and leaves the rest out
 (no "blocked" or "budget" notes are sent). Each run ends with one log line,
-`RUN SUMMARY searches_sent=… blocks=… completed=yes|no`, which is where to look.
+`RUN SUMMARY searches_sent=… blocks=… completed=yes|no`, also appended to `data/icn_runs.log`, which is
+where to look. The daily run is at 03:00 (Google allowed the most then) and posts silently (`DEAL_SILENT=1`).
 
 With the defaults (8 destinations, 16 searches): 8 one-way fares, 4 round trips (2 searches each) and no split
 search. The split search only runs with a bigger budget or fewer destinations.
