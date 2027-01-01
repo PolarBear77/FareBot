@@ -11,3 +11,4 @@ farebot.lock
 *.bak
 *.bak.partial
 data/
+.venv/

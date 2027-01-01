@@ -20,6 +20,13 @@ def allowed_users(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def icn_files(monkeypatch, tmp_path):
+    """The Incheon alert's destination list and price history never touch data/ in tests."""
+    monkeypatch.setattr("services.destinations.DESTINATIONS_FILE", tmp_path / "icn_destinations.json")
+    monkeypatch.delenv("DESTINATIONS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def utc_timezone(monkeypatch):
     monkeypatch.setattr("utils.date_parser._bot_timezone", lambda: timezone.utc)
 
