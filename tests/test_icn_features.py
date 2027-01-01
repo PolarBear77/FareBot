@@ -250,3 +250,25 @@ def test_old_round_trip_rows_are_keyed_by_stay_length(tmp_path):
     assert rows == [("RT",)]
     PriceHistory(path)   # opening it again migrates
     assert sqlite3.connect(path).execute("SELECT trip FROM observations").fetchall() == [("RT3",)]
+
+
+def test_silent_send_sets_disable_notification(monkeypatch):
+    import httpx
+
+    from tools import icn_deals
+    sent = []
+
+    def handler(request):
+        import json
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(icn_deals.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:TEST")
+    monkeypatch.setenv("DEAL_CHAT_ID", "-1001")
+    monkeypatch.setenv("DEAL_SILENT", "1")
+    assert icn_deals.send_telegram(["hi"]) == [7] and sent[0]["disable_notification"] is True
+    monkeypatch.delenv("DEAL_SILENT")
+    icn_deals.send_telegram(["hi"])
+    assert sent[1]["disable_notification"] is False and "message_thread_id" not in sent[1]

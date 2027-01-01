@@ -31,6 +31,11 @@ logger = logging.getLogger("icn_deals")
 LAST_ALERT = config.BASE_DIR / "data" / "last_icn_alert.html"  # data/ is gitignored
 
 
+def silent() -> bool:
+    """DEAL_SILENT=1 posts without a notification sound, for a run scheduled at night."""
+    return os.getenv("DEAL_SILENT", "").strip().lower() in ("1", "true", "yes")
+
+
 def send_telegram(chunks: list[str]) -> list[int]:
     """Post each chunk with the Bot API; returns the message ids. Raises on any failure."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -41,7 +46,8 @@ def send_telegram(chunks: list[str]) -> list[int]:
     ids = []
     with httpx.Client(timeout=30) as client:
         for chunk in chunks:
-            payload = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
+            payload = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True,
+                       "disable_notification": silent()}
             if topic:
                 payload["message_thread_id"] = int(topic)
             response = client.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload)
