@@ -144,8 +144,10 @@ def route_lines(index: int, route: RouteResult, verdict: Optional[Verdict] = Non
 def observed_ago(observed: datetime, now: datetime) -> str:
     """'방금 관측', '5시간 전 관측', '2일 전 관측': a stored round trip never reads as a live price."""
     minutes = int((now - observed).total_seconds() // 60)
-    if minutes < 60:
+    if minutes < 5:
         return "방금 관측"
+    if minutes < 60:
+        return f"{minutes}분 전 관측"
     if minutes < 24 * 60:
         return f"{minutes // 60}시간 전 관측"
     return f"{minutes // (24 * 60)}일 전 관측"
@@ -165,16 +167,20 @@ def stored_trip_lines(index: int, trip: StoredTrip, now: datetime, verdict: Opti
     lines = [f"{index}. <b>{place(trip.origin)} ⇄ {place(trip.destination)}</b> · {day_label(trip.depart_date)} → "
              f"{day_label(trip.return_date)} · {trip.nights}박 · 🕘 {observed_ago(trip.observed_at, now)}"]
     rt, pair = d.get("round_trip"), d.get("two_oneways")
+    # Rows stored before the details were kept have only the airline of the outbound flight.
+    first_leg = _leg(d.get("rt_out") or d.get("out")) or escape(trip.airline or "항공사 미확인")
     if trip.fare_kind == ROUND_TRIP:
-        lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>왕복 1장</b> · 가는 편 {_leg(d.get('rt_out'))}")
+        lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>왕복 1장</b> · 가는 편 {first_leg}")
         if pair is not None:
             lines.append(f"   ↔️ 편도 2장이면 {money(pair, currency)} → 왕복 1장이 {money(pair - trip.price, currency)} 쌈")
-    else:
+    elif d.get("out") and d.get("back"):
         lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>편도 2장</b>(따로 예약)")
-        lines.append(f"   ① 가는 편 {money(d['out']['price'], currency)} · {_leg(d.get('out'))}")
-        lines.append(f"   ② 오는 편 {money(d['back']['price'], currency)} · {_leg(d.get('back'))}")
-        if rt is not None:
-            lines.append(f"   ↔️ 왕복 1장이면 {money(rt, currency)} → 편도 2장이 {money(rt - trip.price, currency)} 쌈")
+        lines.append(f"   ① 가는 편 {money(d['out']['price'], currency)} · {_leg(d['out'])}")
+        lines.append(f"   ② 오는 편 {money(d['back']['price'], currency)} · {_leg(d['back'])}")
+    else:
+        lines.append(f"   💰 <b>{money(trip.price, currency)}</b> · <b>편도 2장</b>(따로 예약) · 가는 편 {first_leg}")
+    if trip.fare_kind != ROUND_TRIP and rt is not None:
+        lines.append(f"   ↔️ 왕복 1장이면 {money(rt, currency)} → 편도 2장이 {money(rt - trip.price, currency)} 쌈")
     evidence = verdict_line(verdict, trip.price, currency)
     if evidence:
         lines.append(evidence)

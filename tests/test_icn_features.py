@@ -298,7 +298,7 @@ def test_stored_round_trip_lines_say_how_old_they_are():
     assert "왕복 1장" in text and "편도 2장이면 ₩1,052,247 → 왕복 1장이 ₩187,247 쌈" in text and "LH719+LH1872" in text
     two = "\n".join(stored_trip_lines(1, stored(1052247, TWO_ONEWAYS, hours_ago=50), NOW))
     assert "2일 전 관측" in two and "① 가는 편 ₩431,400 · Etihad(EY823+EY85)" in two
-    assert observed_ago(NOW - timedelta(minutes=10), NOW) == "방금 관측"
+    assert observed_ago(NOW - timedelta(minutes=2), NOW) == "방금 관측"
 
 
 def test_latest_round_trip_per_stay_skips_old_and_departed(tmp_path):
@@ -324,3 +324,10 @@ def test_alert_shows_stored_round_trips_and_leaves_out_routes_without_any():
     text = scan_message(ScanResult(settings, routes), NOW, 8, RT, [stored()], {}, searches=8)
     assert "⇄ 로마(ROM)" in text and "5시간 전 관측" in text and "⇄ 방콕(BKK)" not in text
     assert "분할발권" not in text and "차단" not in text and "한도" not in text
+
+
+def test_rows_stored_before_details_still_render():
+    old = StoredTrip("ICN", "TYO", "RT3", "2027-02-01", "2027-02-04", 386528, "KRW", TWO_ONEWAYS,
+                     NOW - timedelta(minutes=20), {}, "Air Seoul")
+    text = "\n".join(stored_trip_lines(1, old, NOW))
+    assert "편도 2장</b>(따로 예약) · 가는 편 Air Seoul" in text and "20분 전 관측" in text

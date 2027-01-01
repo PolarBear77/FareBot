@@ -98,6 +98,7 @@ class StoredTrip:
     fare_kind: str
     observed_at: datetime
     details: dict
+    airline: Optional[str] = None
 
     @property
     def nights(self) -> int:
@@ -165,14 +166,15 @@ class PriceHistory:
         """The newest stored round trip per stay length for a route, if it's recent and hasn't departed."""
         since = (now - timedelta(days=max_age_days)).isoformat(timespec="seconds")
         rows = self.conn.execute(
-            "SELECT trip, depart_date, return_date, price, currency, fare_kind, run_at, details FROM observations o"
+            "SELECT trip, depart_date, return_date, price, currency, fare_kind, run_at, details, airline"
+            " FROM observations o"
             " WHERE origin=? AND destination=? AND trip LIKE 'RT%' AND run_at >= ? AND depart_date > ?"
             " AND run_at = (SELECT MAX(run_at) FROM observations i WHERE i.origin=o.origin"
             " AND i.destination=o.destination AND i.trip=o.trip) ORDER BY trip",
             (origin, destination, since, now.date().isoformat())).fetchall()
         return [StoredTrip(origin, destination, trip, dep, ret, price, currency, kind,
-                           datetime.fromisoformat(run_at), json.loads(details) if details else {})
-                for trip, dep, ret, price, currency, kind, run_at, details in rows]
+                           datetime.fromisoformat(run_at), json.loads(details) if details else {}, airline)
+                for trip, dep, ret, price, currency, kind, run_at, details, airline in rows]
 
     def judge(self, origin: str, destination: str, trip: str, currency: str, price: float,
               now: datetime) -> Verdict:
